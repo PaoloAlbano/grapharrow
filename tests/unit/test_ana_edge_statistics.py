@@ -1,5 +1,7 @@
 """Exercise verified ANA relationship statistics across canonical table changes."""
 
+from collections.abc import Iterable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +10,8 @@ import pytest
 
 from grapharrow.adapters.filesystem import FileSystemAdapter
 from grapharrow.core import property_codec
+from grapharrow.domain import DatasetFile
+from grapharrow.storage.contracts import EdgePropertySource
 from grapharrow.use_cases import ana_edge_statistics
 from grapharrow.use_cases.ana_edge_statistics import EdgePropertyStatisticsCache
 
@@ -128,3 +132,60 @@ def test_edge_statistics_fall_back_to_canonical_rows(tmp_path: Path, condition: 
         assert path.is_dir()
     else:
         assert path.read_bytes() == valid
+
+
+def test_file_statistics_preserve_hits_when_the_scan_exceeds_the_cache() -> None:
+    calls: list[int] = []
+    rows = {
+        1: (1, "R", {"p": 1}),
+        2: (2, "R", {"p": 2}),
+        3: (3, "R", {"p": 3}),
+        4: (4, "R", {"p": None}),
+        5: (1, "S", {"p": "new value"}),
+    }
+
+    def load(version: int) -> pa.Table:
+        calls.append(version)
+        return _edges([rows[version]])
+
+    def sources(versions: list[int]) -> Iterable[EdgePropertySource]:
+        for version in versions:
+            yield (DatasetFile(f"part-{version}.parquet", 1, "edges"),), partial(load, version)
+
+    # Derive the budget from the accounted footprint on this Python version.
+    sized = EdgePropertyStatisticsCache(None, 16_384)
+    sized.discover_files(sources([1, 2]))
+    budget = sized._file_bytes
+    cache = EdgePropertyStatisticsCache(None, budget)
+
+    original = [1, 2, 3, 4]
+    expected = EdgePropertyStatisticsCache(None, 0).discover(_edges([rows[v] for v in original]))
+    assert cache.discover_files(sources(original)) == expected
+    calls.clear()
+    assert cache.discover_files(sources(original)) == expected
+    assert calls == [3, 4]
+    calls.clear()
+    assert cache.discover_files(sources(list(reversed(original)))) == expected
+    assert calls == [4, 3]
+
+    # Replace one cached file and drop an uncached range. File identity must
+    # invalidate the old types, while the other cached file remains reusable.
+    changed = [5, 2, 3]
+    expected = EdgePropertyStatisticsCache(None, 0).discover(_edges([rows[v] for v in changed]))
+    calls.clear()
+    assert cache.discover_files(sources(changed)) == expected
+    assert calls == [5, 3]
+    assert len(cache._files) == 1
+    assert 0 < cache._file_bytes < budget
+
+    # The next scan can admit changed files into the reclaimed space.
+    calls.clear()
+    assert cache.discover_files(sources(changed)) == expected
+    assert calls == [5, 3]
+    calls.clear()
+    assert cache.discover_files(sources(changed)) == expected
+    assert calls == [3]
+    assert cache._file_bytes <= budget
+
+    assert cache.discover_files(sources([])) == ([], [])
+    assert cache._file_bytes == 0

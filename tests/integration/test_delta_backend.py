@@ -2740,12 +2740,84 @@ def test_delta_ana_pattern_reads_only_selected_edge_properties_from_its_snapshot
         ) == [[2020, 2025], [2025, 2020]]
 
         with monkeypatch.context() as patch:
-            patch.setattr(ana_patterns, "_MAX_SELECTIVE_EDGES", 1)
+            patch.setattr(ana_patterns, "_MAX_SELECTIVE_EDGE_SOURCES", 0)
             assert pattern(pinned) == [[2020], [2025]]
         assert full_reads
 
 
-@pytest.mark.parametrize("delta_database", ["local"], indirect=True)
+@pytest.mark.parametrize(
+    ("delta_database", "count"),
+    [("local", 129), ("local", 2049), ("s3", 2049)],
+    indirect=["delta_database"],
+)
+def test_delta_ana_batches_property_reads_for_wide_patterns(
+    delta_database: tuple[str | Path, GraphArrowSettings],
+    count: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from grapharrow.domain.records import EdgeRecord, NodeRecord
+
+    path, settings = delta_database
+    app = build_application(
+        path, settings=settings.model_copy(update={"edge_parquet_range_size": 1024})
+    )
+    graph = app.use_cases.graph
+    graph.publish_records(
+        previous_state=graph.load_state(),
+        new_nodes=(
+            NodeRecord(1, ("Seed",), {}),
+            NodeRecord(2, ("Target",), {}),
+            NodeRecord(3, ("Excluded",), {}),
+        ),
+        new_edges=(
+            EdgeRecord(1, "LINK", 1, 3, {"weight": -1}),
+            *(EdgeRecord(edge, "LINK", 1, 2, {"weight": edge}) for edge in range(2, count + 2)),
+        ),
+    )
+    store = app.repositories.graph
+    load = store.load_edge_property_payloads
+    read = store._read_partition
+    selected: list[set[int]] = []
+    full_reads: list[str] = []
+
+    def track_ids(files, edge_ids):
+        selected.append(edge_ids.copy())
+        return load(files, edge_ids)
+
+    def track_read(snapshot_id, kind, columns, expression):
+        if kind.startswith("edges") and "properties_json" in columns and expression is None:
+            full_reads.append(kind)
+        return read(snapshot_id, kind, columns, expression)
+
+    monkeypatch.setattr(store, "load_edge_property_payloads", track_ids)
+    monkeypatch.setattr(store, "_read_partition", track_read)
+    expected = list(range(2, count + 2))
+    pattern = {
+        "start_label": "Seed",
+        "hops": [{"relationship_type": "LINK", "target_label": "Target", "rel_as": "r"}],
+        "distinct": False,
+    }
+    with GraphArrowAgentBackend(app) as workflow:
+        for tool in ("pattern_query", "multi_hop_query"):
+            selected.clear()
+            result = workflow.call(
+                tool,
+                {**pattern, "select": [{"var": "r", "property": "weight"}]},
+            )
+            rows = workflow.call("fetch", {"from": result["handle"], "limit": count})["rows"]
+            assert rows == [[edge] for edge in expected]
+            assert selected == [
+                set(expected[start : start + 2048]) for start in range(0, count, 2048)
+            ]
+            assert not full_reads
+
+        selected.clear()
+        workflow.call("pattern_query", {**pattern, "limit": 1})
+        assert selected == [{2}]
+        assert not full_reads
+
+
+@pytest.mark.parametrize("delta_database", ["local", "s3"], indirect=True)
 @pytest.mark.parametrize("cache_enabled", [False, True])
 def test_delta_ana_schema_reads_only_changed_edge_property_ranges(
     delta_database: tuple[str | Path, GraphArrowSettings],

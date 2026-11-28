@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, TypedDict, cast
 
+import orjson
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.compute as pc  # type: ignore[import-untyped]
 
@@ -56,7 +57,7 @@ class EdgePropertyStatisticsCache:
         self._disk = disk
         self._max_bytes = max_bytes
         self._memory: dict[str, _RangeEntry] | None = {} if retain_in_memory else None
-        self._files: OrderedDict[tuple[DatasetFile, ...], tuple[_RangeStats, int]] = OrderedDict()
+        self._files: dict[tuple[DatasetFile, ...], tuple[bytes, int]] = {}
         self._file_bytes = 0
 
     def discover(self, edges: pa.Table) -> tuple[list[str], list[dict[str, Any]]]:
@@ -80,22 +81,27 @@ class EdgePropertyStatisticsCache:
         return _summarize(self._scan_files(sources))
 
     def _scan_files(self, sources: Iterable[EdgePropertySource]) -> Iterator[_RangeStats]:
+        # Keep existing entries until the scan identifies which files are still
+        # active. Evicting on each miss can discard every later hit in file order.
+        unused = set(self._files)
         for files, load in sources:
             entry = self._files.get(files)
             if entry is not None:
-                self._files.move_to_end(files)
-                yield entry[0]
+                unused.discard(files)
+                yield cast(_RangeStats, orjson.loads(entry[0]))
                 continue
             stats = _collect_properties(load())
-            if files:
-                size = retained_size((files, stats)) + 128
-                if size <= self._max_bytes:
-                    while self._file_bytes + size > self._max_bytes:
-                        _, (_, released) = self._files.popitem(last=False)
-                        self._file_bytes -= released
-                    self._files[files] = stats, size
+            if files and self._file_bytes < self._max_bytes:
+                # Retain a compact payload instead of a Python object tree per file.
+                payload = orjson.dumps(stats)
+                size = retained_size((files, payload)) + 128
+                if self._file_bytes + size <= self._max_bytes:
+                    self._files[files] = payload, size
                     self._file_bytes += size
             yield stats
+        for files in unused:
+            _, size = self._files.pop(files)
+            self._file_bytes -= size
 
     def _load(self, path: Path) -> dict[str, _RangeEntry]:
         with suppress(OSError, ValueError, RecursionError):

@@ -38,7 +38,7 @@ from grapharrow.use_cases.ana_seed import select_node_ids
 _BATCH_SOURCE_THRESHOLD = 8
 _EDGE_ROW_BATCH_SIZE = 256
 _MAX_SELECTIVE_EDGE_SOURCES = 32
-_MAX_SELECTIVE_EDGES = 128
+_EDGE_PROPERTY_BATCH_SIZE = 2048
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,19 +345,18 @@ def iter_extend_rows(
                 and full_scan is None
                 and len(batch) <= _MAX_SELECTIVE_EDGE_SOURCES
             ):
-                matches = matching_edges(batch, topology, properties=False)
-                pairs = list(islice(matches, _MAX_SELECTIVE_EDGES + 1))
-                if len(pairs) <= _MAX_SELECTIVE_EDGES:
-                    visible = list(admitted(pairs))
-                    if visible:
-                        properties = backend._edge_properties_for_ids(
-                            {edge["edge_id"] for _, edge in visible}
-                        )
-                        for row, edge in visible:
-                            yield bind(row, edge, properties[edge["edge_id"]])
-                    continue
+                # Bound property reads without restarting the topology traversal.
+                candidates = admitted(matching_edges(batch, topology, properties=False))
+                while visible := list(islice(candidates, _EDGE_PROPERTY_BATCH_SIZE)):
+                    properties = backend._edge_properties_for_ids(
+                        {edge["edge_id"] for _, edge in visible}
+                    )
+                    for row, edge in visible:
+                        yield bind(row, edge, properties[edge["edge_id"]])
+                    del properties
+                continue
 
-            # Wide expansions share the full Arrow scan across their source batches.
+            # Expansions with broad source batches share one full Arrow scan.
             if full_scan is None:
                 full_scan = backend._traversal_scan(rel_type, properties=True)
             for row, edge in admitted(matching_edges(batch, full_scan, properties=True)):

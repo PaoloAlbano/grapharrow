@@ -294,6 +294,13 @@ buffers use temporary memory beyond the retained-state reservation. See the
 [shared-engine benchmark](benchmarks/shared-adjacency.md) for cross-interface
 measurements and cache/transaction limits.
 
+On Delta, `pattern_query` and `multi_hop_query` can use the pinned topology
+for batches with a small number of source rows. The reader projects the
+properties of matched edge IDs from their ranges in bounded batches, even
+when a source has many neighbors. Broad source batches can still use a
+shared scan. The property batch limit counts matches. Parquet decoding and
+large individual properties can require additional temporary memory.
+
 ## Seed filters and entity ranking
 
 Pattern execution applies validated start-variable filters before constructing
