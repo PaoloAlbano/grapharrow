@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import re
+from bisect import bisect_left
 from collections.abc import Generator, Iterable
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import cast
@@ -364,6 +366,102 @@ class GraphRepository:
             return False
         names = {_adjacency_rel_type_from_file(file) for file in files}
         return None not in names and rel_type in names and f"`{rel_type}`" not in names
+
+    def has_relationship_type(self, snapshot: SnapshotManifest, rel_type: str) -> bool:
+        """Check observed types without decoding edge payloads or retaining the topology."""
+        with closing(
+            self._parquet.iter_dataset_batches(
+                [self._absolute_location(file.path) for file in snapshot.edges],
+                columns=["rel_type"],
+                predicates=(ScanPredicate("rel_type", "=", rel_type),),
+                batch_size=4096,
+            )
+        ) as batches:
+            return any(pc.any(pc.equal(batch["rel_type"], rel_type)).as_py() for batch in batches)
+
+    def select_adjacency(
+        self,
+        snapshot: SnapshotManifest,
+        rel_type: str,
+        node_ids: tuple[int, ...],
+        columns: tuple[str, ...],
+        *,
+        max_rows: int,
+    ) -> pa.Table | None:
+        """Read Native adjacency for a small frontier in canonical edge order."""
+        keys = pa.array(node_ids, type=pa.int64())
+        selected = []
+        count = 0
+        for column in columns:
+            incoming = column == "dst_id"
+            files = snapshot.adjacency_by_dest if incoming else snapshot.adjacency_by_source
+            direction = "by_dest" if incoming else "by_source"
+            if not self.has_complete_adjacency(snapshot, rel_type, incoming=incoming):
+                return None
+            for file in files:
+                parts = PurePosixPath(file.path).parts
+                if len(parts) != 5 or parts[:3] != ("derived", "adjacency", direction):
+                    # Nested paths can make distinct types appear to have the same name.
+                    return None
+            if not node_ids:
+                continue
+            paths = [
+                self._absolute_location(file.path)
+                for file in _files_covering_keys(
+                    self.adjacency_files(files, rel_type=rel_type), node_ids
+                )
+            ]
+            with closing(
+                self._parquet.iter_dataset_batches(
+                    paths,
+                    columns=ADJACENCY_BY_SOURCE_SCHEMA.names,
+                    predicates=(ScanPredicate(column, "in", node_ids),),
+                    batch_size=4096,
+                )
+            ) as batches:
+                for batch in batches:
+                    mask = pc.is_in(batch[column], value_set=keys)
+                    if column == "dst_id" and "src_id" in columns:
+                        # Edges with both endpoints in the frontier are already included.
+                        mask = pc.and_(mask, pc.invert(pc.is_in(batch["src_id"], value_set=keys)))
+                    rows = batch.filter(mask)
+                    count += rows.num_rows
+                    if count > max_rows:
+                        return None
+                    if rows.num_rows:
+                        selected.append(rows)
+        edges = pa.Table.from_batches(selected, schema=ADJACENCY_BY_SOURCE_SCHEMA)
+        if count <= 1:
+            return edges
+
+        # Adjacency files are ordered by endpoints, while ANA exposes canonical row order.
+        edge_ids = edges["edge_id"].combine_chunks()
+        requested = tuple(sorted(edge_ids.to_pylist()))
+        paths = [
+            self._absolute_location(file.path)
+            for file in _files_covering_keys(snapshot.edges, requested)
+        ]
+        positions = []
+        count_positions = 0
+        with closing(
+            self._parquet.iter_dataset_batches(
+                paths,
+                columns=["edge_id"],
+                predicates=(ScanPredicate("edge_id", "in", requested),),
+                batch_size=4096,
+            )
+        ) as batches:
+            for batch in batches:
+                indices = pc.drop_null(pc.index_in(batch["edge_id"], value_set=edge_ids))
+                count_positions += len(indices)
+                if count_positions > count:
+                    return None
+                if len(indices):
+                    positions.append(indices)
+        order = pa.concat_arrays(positions) if positions else pa.array([], type=pa.int32())
+        if len(order) != count or len(pc.unique(order)) != count:
+            return None
+        return edges.take(order)
 
     def load_adjacency_by_source_table(
         self, files: tuple[DatasetFile, ...], *, predicates: tuple[ScanPredicate, ...] = ()
@@ -1319,6 +1417,18 @@ def _adjacency_rel_type_from_file(dataset_file: DatasetFile) -> str | None:
     ):
         return None
     return parts[-2]
+
+
+def _files_covering_keys(
+    files: tuple[DatasetFile, ...], keys: tuple[int, ...]
+) -> Generator[DatasetFile, None, None]:
+    for file in files:
+        if file.min_key is None or file.max_key is None:
+            yield file
+            continue
+        first = bisect_left(keys, file.min_key)
+        if first < len(keys) and keys[first] <= file.max_key:
+            yield file
 
 
 __all__ = ["EdgeRecord", "GraphRepository", "NodeRecord", "PersistedGraph"]

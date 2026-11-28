@@ -64,6 +64,7 @@ Use `--no-ana` or `GRAPHARROW_ANA_ENABLED=false` to disable the interface.
 | `GRAPHARROW_ANA_MAX_ROWS_PER_SESSION` | `100000` | Sum of rows retained across workflow handles |
 | `GRAPHARROW_ANA_MAX_BYTES_PER_SESSION` | `67108864` | Accounted snapshot, handle, lineage and page bytes (64 MiB) |
 | `GRAPHARROW_ANA_MAX_TOTAL_BYTES` | `536870912` | Shared accounted bytes for the HTTP application (512 MiB) |
+| `GRAPHARROW_ANA_NATIVE_LAZY_EDGES_ENABLED` | `false` | Defer edge reads for new Native workflows |
 | `GRAPHARROW_ANA_PERSISTENT_SCHEMA_CACHE_ENABLED` | `true` | Reuse schema cache files on native local storage |
 | `GRAPHARROW_ANA_EDGE_SCHEMA_CACHE_MAX_BYTES` | `1048576` | Budget for Native relationship statistics on disk, or for the recent ANA schema and relationship statistics in Delta memory (1 MiB, `0` disables retention between workflows) |
 | `GRAPHARROW_SNAPSHOT_TABLE_CACHE_MAX_BYTES` | `67108864` | Per-application budget for shared Arrow tables used by ANA and Cypher (64 MiB, `0` disables sharing) |
@@ -293,6 +294,14 @@ dataset is required. Building the index and gathering Arrow
 buffers use temporary memory beyond the retained-state reservation. See the
 [shared-engine benchmark](benchmarks/shared-adjacency.md) for cross-interface
 measurements and cache/transaction limits.
+
+On Native, enable `GRAPHARROW_ANA_NATIVE_LAZY_EDGES_ENABLED=true` to open
+new workflows with the pinned node snapshot and defer edge reads. A selective
+`expand` reads the matching endpoints from the persisted outgoing or incoming
+adjacency. It reads only canonical edge IDs to restore row order. The
+optimized path accepts up to 32 distinct source IDs and 32,768 matching edges
+with complete adjacency for the requested directions. Other calls can load
+larger edge tables on demand. Node tables are still loaded at session open.
 
 On Delta, `pattern_query` and `multi_hop_query` can use the pinned topology
 for batches with a small number of source rows. The reader projects the

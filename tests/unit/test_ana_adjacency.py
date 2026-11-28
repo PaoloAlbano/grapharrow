@@ -10,6 +10,8 @@ import pyarrow.compute as pc
 import pytest
 
 from grapharrow.app import build_application
+from grapharrow.config import GraphArrowSettings
+from grapharrow.domain.records import EdgeRecord, NodeRecord
 from grapharrow.use_cases.ana import GraphArrowAgentBackend
 from grapharrow.use_cases.ana_adjacency import AnaAdjacency
 from grapharrow.use_cases.ana_resources import AnaQuotaExceeded, AnaResourceBudget, retained_size
@@ -139,7 +141,7 @@ def test_index_is_lazy_bounded_and_released(tmp_path: Path, cap: int) -> None:
 
 @pytest.mark.parametrize("direction", ["out", "in", "both"])
 def test_expand_matches_fallback_with_loops_parallel_edges_and_exclusions(
-    tmp_path: Path, direction: str
+    tmp_path: Path, direction: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = build_application(tmp_path / "db")
     _, nodes = app.use_cases.graph.create_nodes_bulk(
@@ -156,9 +158,17 @@ def test_expand_matches_fallback_with_loops_parallel_edges_and_exclusions(
         )
     )
     signatures = []
-    for cap in [0, 8 * 1024 * 1024]:
+
+    def reject_canonical(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Selective Native expand must not load canonical edges")
+
+    for cap, lazy in [(0, False), (8 * 1024 * 1024, False), (8 * 1024 * 1024, True)]:
         app.settings.ana_adjacency_index_max_bytes_per_session = cap
-        with GraphArrowAgentBackend(app) as backend:
+        app.settings.ana_native_lazy_edges_enabled = lazy
+        with monkeypatch.context() as patch, GraphArrowAgentBackend(app) as backend:
+            if lazy:
+                patch.setattr(app.repositories.graph, "load_edge_table", reject_canonical)
+                assert backend._state.edge_table.num_rows == 0
             seed = backend.call("node_scan", {"label": "Node", "limit": 3})
             args = {
                 "from": seed["handle"],
@@ -183,7 +193,95 @@ def test_expand_matches_fallback_with_loops_parallel_edges_and_exclusions(
                     backend._handle_store.handles[second["handle"]].metadata,
                 ]
             )
-    assert signatures[0] == signatures[1]
+    assert signatures[0] == signatures[1] == signatures[2]
+
+
+@pytest.mark.parametrize("pushdown", [True, False])
+def test_lazy_native_expand_keeps_canonical_order_and_pinned_files(
+    tmp_path: Path, pushdown: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "db"
+    writer = build_application(path)
+    graph = writer.use_cases.graph
+    graph.publish_records(
+        previous_state=graph.load_state(),
+        new_nodes=(
+            NodeRecord(1, ("Seed",), {"name": "seed"}),
+            NodeRecord(2, ("Target",), {"name": "first by endpoint"}),
+            NodeRecord(3, ("Target",), {"name": "first canonically"}),
+        ),
+        new_edges=(EdgeRecord(3, "LINK", 1, 3, {}), EdgeRecord(1, "LINK", 1, 2, {})),
+    )
+    app = build_application(
+        path,
+        settings=GraphArrowSettings(
+            ana_native_lazy_edges_enabled=True, parquet_filter_pushdown_enabled=pushdown
+        ),
+    )
+
+    def reject_canonical(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("The workflow should read only adjacency and canonical edge IDs")
+
+    monkeypatch.setattr(app.repositories.graph, "load_edge_table", reject_canonical)
+    with GraphArrowAgentBackend(app) as pinned:
+        seed = pinned.call("node_scan", {"label": "Seed", "limit": 1})
+        args = {
+            "from": seed["handle"],
+            "source": "seed",
+            "relationship_type": "LINK",
+            "target_label": "Target",
+        }
+        writer.use_cases.cypher.execute("MATCH ()-[r:LINK]->() WHERE id(r) = 3 DELETE r")
+        writer.use_cases.admin.compact()
+        writer.use_cases.admin.vacuum()
+
+        first = pinned.call("expand", {**args, "limit": 1})
+        assert pinned.call("fetch", {"from": first["handle"]})["rows"] == [["first canonically"]]
+        metadata = pinned._handle_store.handles[first["handle"]].metadata
+        assert metadata["native_entity_query"]["node_ids"] == {2, 3}
+        with pytest.raises(ValueError, match="Unknown relationship type"):
+            pinned.call("expand", {**args, "relationship_type": "UNKNOWN"})
+        with GraphArrowAgentBackend(app) as fresh:
+            new_seed = fresh.call("node_scan", {"label": "Seed", "limit": 1})
+            result = fresh.call("expand", {**args, "from": new_seed["handle"]})
+            assert fresh.call("fetch", {"from": result["handle"]})["rows"] == [
+                ["first by endpoint"]
+            ]
+
+
+@pytest.mark.parametrize("fallback", ["incomplete_manifest", "wide_adjacency"])
+def test_lazy_native_expand_falls_back_for_unsupported_adjacency(
+    tmp_path: Path, fallback: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from grapharrow.use_cases import ana
+
+    app = load_grapharrow(tmp_path / "db")
+    app.settings.ana_native_lazy_edges_enabled = True
+    if fallback == "incomplete_manifest":
+        snapshot = app.storage_backend.capture_snapshot()
+        monkeypatch.setattr(
+            app.storage_backend,
+            "capture_snapshot",
+            lambda: replace(snapshot, adjacency_by_source=()),
+        )
+    else:
+        monkeypatch.setattr(ana, "_MAX_NATIVE_EXPAND_EDGES", 1)
+    with GraphArrowAgentBackend(app) as backend:
+        assert backend._state.edge_table.num_rows == 0
+        seed = backend.call("node_search", {"label": "Company", "value": "Acme"})
+        result = backend.call(
+            "expand",
+            {
+                "from": seed["handle"],
+                "source": "company",
+                "relationship_type": "CEO",
+                "target_label": "Person",
+                "limit": 1,
+            },
+        )
+        assert backend.call("fetch", {"from": result["handle"]})["rows"] == [["Alice"]]
+        assert backend._call_edges is None
+        assert "CEO" in backend.call("schema_overview", {})["relationship_types"]
 
 
 def test_index_pins_snapshot_and_failed_calls_keep_accounting(tmp_path: Path) -> None:

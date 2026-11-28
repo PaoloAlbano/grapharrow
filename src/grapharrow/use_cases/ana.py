@@ -21,6 +21,7 @@ from grapharrow.ana.values import equal as _property_equal
 from grapharrow.app import GraphArrowApplication
 from grapharrow.core import property_codec
 from grapharrow.core.errors import StorageError
+from grapharrow.repositories import GraphRepository
 from grapharrow.use_cases import ana_patterns, ana_roles, ana_search
 from grapharrow.use_cases.ana_edge_statistics import schema_property_type as _property_type
 from grapharrow.use_cases.ana_node_lookup import AnaNodeLookup
@@ -36,6 +37,8 @@ from grapharrow.use_cases.ana_schema_cache import SnapshotSchema
 from grapharrow.use_cases.graph import GraphTabularState
 
 _MAX_SCHEMA_LABEL_PAIRS = 1_048_576
+_MAX_NATIVE_EXPAND_SOURCES = 32
+_MAX_NATIVE_EXPAND_EDGES = 32_768
 
 
 class GraphArrowAgentBackend(AnaRuntime):
@@ -54,6 +57,14 @@ class GraphArrowAgentBackend(AnaRuntime):
             raise ValueError("A new ANA workflow requires an empty handle store")
         self._application = application
         self._edge_topology_only = application.settings.storage_backend == "delta"
+        store = application.repositories.graph
+        self._native_expand_store = (
+            store
+            if application.settings.ana_native_lazy_edges_enabled
+            and isinstance(store, GraphRepository)
+            else None
+        )
+        self._call_edges: pa.Table | None = None
         self._schema_entry = schema_entry
         self._closed = False
         self._call_lock = RLock()
@@ -68,7 +79,10 @@ class GraphArrowAgentBackend(AnaRuntime):
         graph = application.use_cases.graph
         with application.storage_backend.snapshot_open_guard():
             self._snapshot_state: GraphTabularState | None = leases.enter_context(
-                graph.borrow_tabular_state(edge_topology_only=self._edge_topology_only)
+                graph.borrow_tabular_state(
+                    include_edges=self._native_expand_store is None,
+                    edge_topology_only=self._edge_topology_only,
+                )
             )
         state = self._state
         self._property_sources = application.repositories.graph.group_node_property_files(
@@ -83,19 +97,26 @@ class GraphArrowAgentBackend(AnaRuntime):
         self._node_files = node_files
         self._schema_snapshot: SnapshotSchema | None = None
         self._schema_view: dict[str, Any] | None = None
+        self._eager_relationship_types: tuple[str, ...] | None = None
         if self._edge_topology_only:
-            self._relationship_types = tuple(pc.unique(state.edge_table["rel_type"]).to_pylist())
-        else:
+            self._eager_relationship_types = tuple(
+                pc.unique(state.edge_table["rel_type"]).to_pylist()
+            )
+        elif self._native_expand_store is None:
             schema = self._get_snapshot_schema()
             self._schema_snapshot = schema
             self._schema_view = deepcopy(schema.schema)
-            self._relationship_types = tuple(self._schema_view["relationship_types"])
+            self._eager_relationship_types = tuple(self._schema_view["relationship_types"])
         settings = application.settings
-        adjacency_bytes = GraphAdjacency.reservation(
-            self._state.edge_table.num_rows,
-            self._relationship_types,
-            settings.ana_adjacency_index_max_bytes_per_session,
-            node_count=self._state.node_table.num_rows,
+        adjacency_bytes = (
+            0
+            if self._eager_relationship_types is None
+            else GraphAdjacency.reservation(
+                state.edge_table.num_rows,
+                self._eager_relationship_types,
+                settings.ana_adjacency_index_max_bytes_per_session,
+                node_count=state.node_table.num_rows,
+            )
         )
         self._adjacency = graph.adjacency_for_state(self._state) if adjacency_bytes else None
         if (
@@ -121,7 +142,7 @@ class GraphArrowAgentBackend(AnaRuntime):
             if resource_budget is not None
             else AnaResourceBudget(settings.ana_max_total_bytes),
             (self._snapshot_state, self._property_sources),
-            shared_state=(self._schema_snapshot, self._schema_view, self._relationship_types),
+            shared_state=(self._schema_snapshot, self._schema_view, self._eager_relationship_types),
             reserved_bytes=lookup.retained_bytes
             + (self._read_cache.max_bytes if self._read_cache is not None else 0),
         )
@@ -211,6 +232,7 @@ class GraphArrowAgentBackend(AnaRuntime):
                 self._schema_snapshot, self._schema_view = previous_schema
                 raise
             finally:
+                self._call_edges = None
                 self._new_projection_labels = None
 
     def _store(
@@ -274,6 +296,12 @@ class GraphArrowAgentBackend(AnaRuntime):
     def _positions(self) -> Mapping[int, int]:
         assert self._node_lookup is not None
         return self._node_lookup.positions
+
+    @property
+    def _relationship_types(self) -> tuple[str, ...]:
+        if self._eager_relationship_types is not None:
+            return self._eager_relationship_types
+        return tuple(pc.unique(self._edges_with_properties()["rel_type"]).to_pylist())
 
     @property
     def _label_ids(self) -> Mapping[str, tuple[int, ...]]:
@@ -425,7 +453,14 @@ class GraphArrowAgentBackend(AnaRuntime):
         self, rel_type: str, *, properties: bool = False
     ) -> ana_patterns.TraversalScan:
         """Prepare the scan fallback once per expansion or pattern hop."""
-        edges = self._edges_with_properties() if properties else self._state.edge_table
+        if properties:
+            edges = self._edges_with_properties()
+        elif self._native_expand_store is not None:
+            graph = self._application.use_cases.graph
+            with graph.borrow_edge_table(self._state.snapshot, topology_only=True) as edges:
+                return ana_patterns.TraversalScan.for_relationship(edges, rel_type)
+        else:
+            edges = self._state.edge_table
         if self._adjacency is not None:
             return ana_patterns.TraversalScan(edges, None)
         if not properties:
@@ -467,7 +502,8 @@ class GraphArrowAgentBackend(AnaRuntime):
         direction = str(args.get("direction", "out"))
         if direction not in {"in", "out", "both"}:
             raise ValueError(f"Unsupported direction: {direction}")
-        if rel_type not in self._relationship_types:
+        native_store = self._native_expand_store
+        if native_store is None and rel_type not in self._relationship_types:
             raise ValueError(f"Unknown relationship_type {rel_type!r}")
         limit = _int_arg(args, "limit", 10000, min_value=1)
         page_size = _int_arg(args, "page_size", 2000, min_value=1)
@@ -478,7 +514,6 @@ class GraphArrowAgentBackend(AnaRuntime):
             args=args,
             alternatives=["use a selective node_search"],
         )
-        scan = self._traversal_scan(rel_type)
         targets = set(self._label_ids.get(label, ()))
         output = []
         inputs = [row for row in handle.rows if source in row]
@@ -491,6 +526,26 @@ class GraphArrowAgentBackend(AnaRuntime):
             else ("src_id", "dst_id")
         )
         max_batch_rows = max(1024, limit)
+        indexed_candidates = None
+        if native_store is not None:
+            frontier = tuple(sorted(set(node_ids))) if targets else ()
+            if len(frontier) <= _MAX_NATIVE_EXPAND_SOURCES:
+                indexed_candidates = native_store.select_adjacency(
+                    self._state.snapshot,
+                    rel_type,
+                    frontier,
+                    source_columns,
+                    max_rows=_MAX_NATIVE_EXPAND_EDGES,
+                )
+            if indexed_candidates is None and not native_store.has_relationship_type(
+                self._state.snapshot, rel_type
+            ):
+                raise ValueError(f"Unknown relationship type: {rel_type!r}")
+        scan = (
+            self._traversal_scan(rel_type)
+            if indexed_candidates is None
+            else ana_patterns.TraversalScan(indexed_candidates, None)
+        )
         matches_by_source = self._edges_for_sources(
             rel_type,
             node_ids,
@@ -499,18 +554,21 @@ class GraphArrowAgentBackend(AnaRuntime):
             max_batch_rows=max_batch_rows,
             scan=scan,
         )
-        indexed_candidates = None
         if self._adjacency is not None and node_ids and targets:
             indexed_candidates = self._adjacency.select(
                 scan.edges, node_ids, (rel_type,), source_columns
             )
-            if len(node_ids) <= limit and indexed_candidates.num_rows <= max_batch_rows:
-                matches_by_source = ana_patterns.edges_for_sources(
-                    indexed_candidates.select(["edge_id", "src_id", "dst_id"]),
-                    node_ids,
-                    source_columns,
-                    prefiltered=True,
-                )
+        if (
+            indexed_candidates is not None
+            and len(node_ids) <= limit
+            and indexed_candidates.num_rows <= max_batch_rows
+        ):
+            matches_by_source = ana_patterns.edges_for_sources(
+                indexed_candidates.select(["edge_id", "src_id", "dst_id"]),
+                node_ids,
+                source_columns,
+                prefiltered=True,
+            )
         processed = 0
         for row, node_id, selected in zip(inputs, node_ids, matches_by_source, strict=True):
             processed += 1
@@ -641,9 +699,13 @@ class GraphArrowAgentBackend(AnaRuntime):
         return samples
 
     def _edges_with_properties(self) -> pa.Table:
-        if not self._edge_topology_only:
+        if self._call_edges is not None:
+            return self._call_edges
+        if not self._edge_topology_only and self._native_expand_store is None:
             return self._state.edge_table
         with self._application.use_cases.graph.borrow_edge_table(self._state.snapshot) as edges:
+            if self._native_expand_store is not None and self._new_projection_labels is not None:
+                self._call_edges = edges
             return edges
 
     def _edge_properties_for_ids(self, edge_ids: set[int]) -> dict[int, str]:
@@ -683,7 +745,11 @@ class GraphArrowAgentBackend(AnaRuntime):
             node_labels = nodes["labels"].to_pylist()
             node_properties = self._discover_node_properties(node_labels)
 
-        edges = self._state.edge_table
+        edges = (
+            self._state.edge_table
+            if self._native_expand_store is None
+            else self._edges_with_properties()
+        )
         patterns = _arrow_label_relationships(nodes, edges)
         if patterns is None:
             if node_labels is None:

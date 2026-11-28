@@ -1,6 +1,11 @@
+import json
+from pathlib import Path
+from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
 
+from grapharrow.config import GraphArrowSettings
 from grapharrow.interfaces.rest import create_rest_app
 from tests.integration.support import (
     MotoS3Context,
@@ -10,6 +15,55 @@ from tests.integration.support import (
     load_json_object,
     read_parquet_object,
 )
+
+
+@pytest.mark.integration
+def test_ana_expands_from_native_s3_adjacency_without_loading_all_edges(
+    moto_s3_filesystem: MotoS3Context, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = "test-native-adjacency-reader-key-123"
+    auth_path = tmp_path / "ana-clients.json"
+    auth_path.write_text(json.dumps({"clients": [{"id": "reader", "api_key": key}]}))
+    monkeypatch.setenv("ANA_AUTH_FILE", str(auth_path))
+    app = create_rest_app(
+        f"{moto_s3_filesystem.bucket_uri}/example-db",
+        filesystem=moto_s3_filesystem.filesystem,
+        settings=GraphArrowSettings(ana_native_lazy_edges_enabled=True),
+    )
+    app.state.grapharrow.use_cases.cypher.execute(
+        "CREATE (a:Seed)-[:LINK]->(:Target {name: 'First'}), "
+        "(a)-[:LINK]->(:Target {name: 'Second'})"
+    )
+
+    def reject_canonical(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Native ANA expand should read only adjacency and canonical edge IDs")
+
+    monkeypatch.setattr(
+        app.state.grapharrow.repositories.graph, "load_edge_table", reject_canonical
+    )
+    with TestClient(app) as client:
+        headers = {"Authorization": f"Bearer {key}"}
+        opened = client.post("/sessions", headers=headers)
+        assert opened.status_code == 201
+        headers["X-ANA-Session"] = opened.headers["X-ANA-Session"]
+
+        def tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+            reply = client.post("/tools/call", headers=headers, json={"tool": name, "args": args})
+            assert reply.status_code == 200, reply.text
+            return reply.json()["result"]
+
+        seed = tool("node_scan", {"label": "Seed", "limit": 1})
+        result = tool(
+            "expand",
+            {
+                "from": seed["handle"],
+                "source": "seed",
+                "relationship_type": "LINK",
+                "target_label": "Target",
+            },
+        )
+        assert tool("fetch", {"from": result["handle"]})["rows"] == [["First"], ["Second"]]
+        assert client.delete("/sessions/current", headers=headers).status_code == 204
 
 
 @pytest.mark.integration
