@@ -1,5 +1,6 @@
 """Columnar pipelines must preserve row semantics and avoid canonical graph reads."""
 
+import json
 import math
 from collections import Counter
 from pathlib import Path
@@ -11,7 +12,53 @@ import pytest
 from grapharrow.app import build_application
 from grapharrow.config import GraphArrowSettings
 from grapharrow.core.errors import QueryError
+from grapharrow.domain.records import EdgeRecord, NodeRecord
 from grapharrow.use_cases import cypher as cypher_module
+
+
+@pytest.mark.parametrize("normalize", [False, True])
+def test_large_label_encoding_preserves_json_for_sliced_chunks(normalize: bool) -> None:
+    lists = [["`A``B`", "é", "a,b"], None, [], ["line\nbreak", '"quoted"', "😀"]] * 90
+    labels = pa.array(lists, type=pa.list_(pa.string()))
+    column = pa.chunked_array([labels.slice(1, 173), labels.slice(175)])
+    rows = lists[1:174] + lists[175:]
+    expected = [
+        json.dumps(["A`B" if normalize and label == "`A``B`" else label for label in row or []])
+        for row in rows
+    ]
+    assert cypher_module._encode_binding_labels(column, normalize=normalize).to_pylist() == expected
+
+
+@pytest.mark.parametrize("backend", ["native", "delta"])
+def test_optional_binding_keeps_labels_nulls_and_nested_integers(
+    tmp_path: Path, backend: str
+) -> None:
+    if backend == "delta":
+        pytest.importorskip("deltalake")
+    app = build_application(tmp_path / "db", settings=GraphArrowSettings(storage_backend=backend))
+    graph = app.use_cases.graph
+    payloads = {1: {"integers": [2**64]}, 3: {"integers": [-(2**63) - 1]}}
+    graph.publish_records(
+        previous_state=graph.load_state(),
+        new_nodes=(
+            *(
+                NodeRecord(i, ("Source", "Extra"), {"serial": i, "payload": payloads.get(i)})
+                for i in range(1, 301)
+            ),
+            NodeRecord(301, ("Target",), {"value": 7}),
+        ),
+        new_edges=(EdgeRecord(1, "LINK", 1, 301, {}),),
+    )
+    result = app.use_cases.cypher.execute(
+        "MATCH (a:Source:Extra) OPTIONAL MATCH (a)-[:LINK]->(b:Target) "
+        "RETURN a.payload AS payload, labels(a) AS labels, b.value AS value "
+        "ORDER BY a.serial LIMIT 3"
+    )
+    assert result.rows == (
+        {"payload": payloads[1], "labels": ["Source", "Extra"], "value": 7},
+        {"payload": None, "labels": ["Source", "Extra"], "value": None},
+        {"payload": payloads[3], "labels": ["Source", "Extra"], "value": None},
+    )
 
 
 @pytest.fixture

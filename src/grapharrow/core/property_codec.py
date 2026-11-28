@@ -68,9 +68,9 @@ def loads(payload: str, *, public: bool = False) -> Any:
     return value
 
 
-def loads_for_schema(payload: str) -> Any:
-    """Decode canonical property objects quickly while preserving observed types."""
-    if payload.startswith("{"):
+def loads_property_map(payload: str) -> Any:
+    """Decode canonical property objects while preserving stored values and types."""
+    if isinstance(payload, str) and payload.startswith("{"):
         try:
             properties = orjson.loads(payload)
             if not _has_ambiguous_float(properties.values()):

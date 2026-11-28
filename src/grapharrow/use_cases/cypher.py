@@ -76,6 +76,7 @@ _DISABLE_PLANNER_ENV = "GRAPHARROW_DISABLE_CYPHER_PLANNER"
 _UNRESOLVED_REFERENCE = object()
 _INCREMENTAL_MATCH_MAX_INPUT_ROWS = 256
 _MAX_VARIABLE_LENGTH_HOPS = 5
+_LABEL_ENCODING_ARROW_MIN_ROWS = 256
 NodeBindingSource: TypeAlias = tuple[NodeRecord, ...] | pa.Table
 EdgeBindingSource: TypeAlias = tuple[EdgeRecord, ...] | pa.Table
 PropertyTableLoader: TypeAlias = Callable[[str, set[str] | None], pa.Table]
@@ -12822,7 +12823,7 @@ def _node_binding_table_from_canonical_table(
     reserved_fields = {_NODE_ID_FIELD, _ENTITY_ID_FIELD, "__join_id", "labels"}
     if requested_fields is None:
         properties = [
-            _normalize_property_map(property_codec.loads(value))
+            _normalize_property_map(property_codec.loads_property_map(value))
             for value in table["properties_json"].to_pylist()
         ]
         property_names = sorted({key for item in properties for key in item})
@@ -12832,7 +12833,7 @@ def _node_binding_table_from_canonical_table(
         )
         if requested_property_fields:
             properties = [
-                _normalize_property_map(property_codec.loads(value))
+                _normalize_property_map(property_codec.loads_property_map(value))
                 for value in table["properties_json"].to_pylist()
             ]
         else:
@@ -13007,7 +13008,26 @@ def _node_binding_table_from_property_projection(
 
 
 def _encode_binding_labels(column: pa.ChunkedArray, *, normalize: bool = False) -> pa.Array:
-    """Reuse the JSON encoding for nodes with the same ordered label list."""
+    """Encode labels for Arrow joins while keeping their ordered JSON representation."""
+    if len(column) >= _LABEL_ENCODING_ARROW_MIN_ROWS and column.type == pa.list_(pa.string()):
+        labels = column.combine_chunks()
+        if labels.null_count:
+            labels = pc.fill_null(labels, pa.scalar([], type=labels.type))
+        flat_labels = pc.dictionary_encode(pc.list_flatten(labels))
+        if not normalize or not flat_labels.null_count:
+            # Encode each distinct label once and assemble the lists in Arrow.
+            dictionary = pa.array(
+                [
+                    json.dumps(_cypher_name(label) if normalize else label)
+                    for label in flat_labels.dictionary.to_pylist()
+                ],
+                type=pa.string(),
+            )
+            values = pc.fill_null(pc.take(dictionary, flat_labels.indices), "null")
+            offsets = pc.subtract(labels.offsets, labels.offsets[0])
+            encoded_labels = pa.ListArray.from_arrays(offsets, values)
+            return pc.binary_join_element_wise("[", pc.binary_join(encoded_labels, ", "), "]", "")
+
     encoded: dict[tuple[str, ...], str] = {}
     rows = []
     for labels in column.to_pylist():

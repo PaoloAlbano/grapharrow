@@ -787,7 +787,7 @@ class GraphArrowAgentBackend(AnaRuntime):
         ):
             if raw == "{}":
                 continue
-            for prop, value in property_codec.loads_for_schema(raw).items():
+            for prop, value in property_codec.loads_property_map(raw).items():
                 property_type = _property_type(value)
                 for label in labels:
                     node_props[label, prop].add(property_type)

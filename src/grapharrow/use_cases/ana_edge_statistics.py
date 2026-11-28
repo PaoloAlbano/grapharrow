@@ -207,7 +207,7 @@ def _collect_properties(rows: pa.Table) -> _RangeStats:
         counts[relationship] += 1
         if raw == "{}":
             continue
-        for prop, value in property_codec.loads_for_schema(raw).items():
+        for prop, value in property_codec.loads_property_map(raw).items():
             types[relationship, prop].add(schema_property_type(value))
             if value is not None:
                 non_null[relationship, prop] += 1

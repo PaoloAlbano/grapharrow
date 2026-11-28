@@ -479,6 +479,25 @@ def test_optional_counts_preserve_zero_across_interfaces(
     comparison_report["optional-zero-counts"]["passed"] = True
 
 
+def test_large_optional_bindings_preserve_labels_and_scalar_aggregates(
+    interfaces: Interfaces,
+) -> None:
+    with interfaces.embedded.write_transaction() as session:
+        session.query("UNWIND range(1, 300) AS serial CREATE (:Source:Observed {serial: serial})")
+        session.query("MATCH (s:Source {serial: 1}) CREATE (s)-[:CHECKED]->(:Reading {value: 7})")
+    results = interfaces.read_cypher(
+        "MATCH (s:Source:Observed) OPTIONAL MATCH (s)-[:CHECKED]->(r:Reading) "
+        "RETURN labels(s) AS node_labels, sum(s.serial) AS total, count(r.value) AS readings",
+        {},
+    )
+    expected = {
+        "columns": ["node_labels", "total", "readings"],
+        "rows": [{"node_labels": ["Source", "Observed"], "total": 45_150, "readings": 1}],
+    }
+    for interface, result in results.items():
+        assert result == expected, interface
+
+
 @pytest.mark.parametrize("writer", ["embedded", "rest", "bolt", "mcp", "cli-ingest"])
 def test_writes_are_visible_across_interfaces_with_ana_snapshot_isolation(
     interfaces: Interfaces, writer: str, comparison_report: Any

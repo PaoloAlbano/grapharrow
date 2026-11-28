@@ -37,9 +37,9 @@ from tests.ana_support import load_grapharrow
         Duration(1, 2, 3),
     ],
 )
-def test_schema_decoder_preserves_canonical_property_types(value: Any) -> None:
+def test_property_map_decoder_preserves_canonical_property_types(value: Any) -> None:
     payload = property_codec.dumps({"property": value})
-    assert property_codec.dumps(property_codec.loads_for_schema(payload)) == payload
+    assert property_codec.dumps(property_codec.loads_property_map(payload)) == payload
 
 
 @pytest.mark.parametrize("multi_label", [False, True])
