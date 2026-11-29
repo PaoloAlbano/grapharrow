@@ -44,6 +44,7 @@ class FilterPlan:
 class AggregateCountPlan:
     input: LogicalPlan
     return_items: tuple[object, ...]
+    grouping_items: tuple[object, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

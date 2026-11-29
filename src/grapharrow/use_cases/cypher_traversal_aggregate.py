@@ -3,14 +3,36 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, cast
 
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.compute as pc  # type: ignore[import-untyped]
 
 from grapharrow.use_cases import cypher as core
-from grapharrow.use_cases.cypher_plan import AggregateCountPlan, ExpandPlan, NodeScanPlan
+from grapharrow.use_cases.cypher_plan import (
+    AggregateCountPlan,
+    ExpandPlan,
+    LogicalPlan,
+    NodeScanPlan,
+)
 from grapharrow.use_cases.graph import GraphTabularState, QueryResult
+
+
+def supports_two_hop_grouping(plan: LogicalPlan, grouping: tuple[core.WithItem, ...]) -> bool:
+    """Support grouping by direct properties of the terminal node."""
+    return (
+        isinstance(plan, ExpandPlan)
+        and isinstance(plan.input, ExpandPlan)
+        and isinstance(plan.input.input, NodeScanPlan)
+        and all(
+            item.source_variable == plan.end_variable
+            and item.source_field is not None
+            and item.source_field not in {"keys", "labels"}
+            and core._decode_function_field(item.source_field) is None
+            for item in grouping
+        )
+    )
 
 
 def try_aggregate_two_hop_path(
@@ -20,22 +42,90 @@ def try_aggregate_two_hop_path(
     adjacency_loader: Callable[[str], pa.Table] | None,
     node_property_loader: core.PropertyTableLoader | None,
 ) -> QueryResult | None:
+    """Reduce the weighted terminal rows to scalar aggregates."""
+    weighted = _weighted_terminal_rows(
+        plan, state, adjacency_loader=adjacency_loader, node_property_loader=node_property_loader
+    )
+    if weighted is None:
+        return None
+    _, columns, weights, end_index = weighted
+    items = cast(tuple[core.ReturnItem, ...], plan.return_items)
+    result: dict[str, Any] = {}
+    for item, column in zip(items, columns, strict=True):
+        contributions = _aggregate_contributions(item, column, weights, end_index)
+        value = pc.sum(contributions).as_py()
+        result[item.expression] = (value or 0) if item.aggregate == "count" else value
+    return QueryResult(tuple(item.expression for item in items), (result,))
+
+
+def try_group_two_hop_path(
+    plan: AggregateCountPlan,
+    state: GraphTabularState,
+    *,
+    adjacency_loader: Callable[[str], pa.Table] | None,
+    node_property_loader: core.PropertyTableLoader | None,
+) -> pa.Table | None:
+    """Group weighted terminal rows before applying the result window."""
+    weighted = _weighted_terminal_rows(
+        plan, state, adjacency_loader=adjacency_loader, node_property_loader=node_property_loader
+    )
+    if weighted is None:
+        return None
+    projection, columns, weights, end_index = weighted
+    if projection is None:
+        return None
+
+    items = cast(tuple[core.ReturnItem, ...], plan.return_items)
+    weighted_groups = projection.take(end_index)
+    aggregate_names = [f"__weighted__.{i}" for i in range(len(items))]
+    for name, item, column in zip(aggregate_names, items, columns, strict=True):
+        weighted_groups = weighted_groups.append_column(
+            name, _aggregate_contributions(item, column, weights, end_index)
+        )
+    keys = projection.column_names
+    grouped = weighted_groups.group_by(keys, use_threads=False).aggregate(
+        [(name, "sum") for name in aggregate_names]
+    )
+    return grouped.rename_columns(
+        [*keys, *(core._binding_column_name(item.expression, "value") for item in items)]
+    )
+
+
+def _aggregate_contributions(
+    item: core.ReturnItem,
+    column: pa.ChunkedArray | pa.Array | None,
+    weights: pa.ChunkedArray,
+    end_index: pa.ChunkedArray,
+) -> pa.Array | pa.ChunkedArray:
+    if item.count_all:
+        return weights
+    assert column is not None
+    values = pc.take(column, end_index)
+    if item.aggregate == "count":
+        return pc.if_else(pc.is_valid(values), weights, 0)
+    # Integer Arrow sums and multiplication have the same wraparound semantics.
+    return pc.multiply(weights, pc.cast(values, pa.int64()))
+
+
+def _weighted_terminal_rows(
+    plan: AggregateCountPlan,
+    state: GraphTabularState,
+    *,
+    adjacency_loader: Callable[[str], pa.Table] | None,
+    node_property_loader: core.PropertyTableLoader | None,
+) -> (
+    tuple[
+        pa.Table | None, list[pa.ChunkedArray | pa.Array | None], pa.ChunkedArray, pa.ChunkedArray
+    ]
+    | None
+):
     """Count legal prefixes per middle node and use them as terminal weights."""
     second = plan.input
     if not isinstance(second, ExpandPlan) or not isinstance(first := second.input, ExpandPlan):
         return None
     start = first.input
-    if (
-        not isinstance(start, NodeScanPlan)
-        or start.properties
-        or start.pushdown_predicate is not None
-        or any(
-            hop.edge_properties
-            or hop.end_properties
-            or hop.edge_pushdown_predicate is not None
-            or hop.end_pushdown_predicate is not None
-            for hop in (first, second)
-        )
+    if not isinstance(start, NodeScanPlan) or any(
+        hop.edge_properties or hop.edge_pushdown_predicate is not None for hop in (first, second)
     ):
         return None
     items = cast(tuple[core.ReturnItem, ...], plan.return_items)
@@ -56,27 +146,63 @@ def try_aggregate_two_hop_path(
 
     start_pattern = core.NodePattern(start.variable, start.labels, start.properties)
     first_step, second_step = core._expand_plan_step(first), core._expand_plan_step(second)
-    start_ids = _node_ids(state.node_table, start_pattern)
-    middle_ids = _node_ids(state.node_table, first_step.node)
-    end = core._apply_node_pattern_filter(
-        core._node_binding_table(
-            state.node_table,
-            second.end_variable,
-            requested_fields=second.end_requested_fields,
-            pattern=second_step.node,
-            node_property_loader=node_property_loader,
-        ),
+    end = _filtered_nodes(
+        state.node_table,
         second_step.node,
+        second.end_requested_fields,
+        second.end_pushdown_predicate,
+        node_property_loader,
     )
-    end_ids = end[core._binding_column_name(second.end_variable, core._NODE_ID_FIELD)]
+    if end is None:
+        return None
     columns = [None if item.count_all else core._aggregate_input_array(end, item) for item in items]
     if any(
-        item.aggregate == "sum" and (column is None or not pa.types.is_signed_integer(column.type))
+        not item.count_all
+        and (
+            column is None
+            or (item.aggregate == "sum" and not pa.types.is_signed_integer(column.type))
+        )
         for item, column in zip(items, columns, strict=True)
     ):
         # Floating-point reassociation and encoded values need the regular aggregate path.
         return None
+    projection = None
+    if plan.grouping_items:
+        grouping = cast(tuple[core.WithItem, ...], plan.grouping_items)
+        projection = core._project_with_items_table(end, grouping)
+        if any(
+            not (
+                pa.types.is_null(column.type)
+                or pa.types.is_boolean(column.type)
+                or pa.types.is_integer(column.type)
+                or pa.types.is_string(column.type)
+            )
+            or core._has_encoded_values(column)
+            for column in projection.columns
+        ) or any(column is not None and core._has_encoded_values(column) for column in columns):
+            # Encoded values can require Python grouping and value equality.
+            return None
 
+    start_rows = _filtered_nodes(
+        state.node_table,
+        start_pattern,
+        start.requested_fields,
+        start.pushdown_predicate,
+        node_property_loader,
+    )
+    middle_rows = _filtered_nodes(
+        state.node_table,
+        first_step.node,
+        first.end_requested_fields,
+        first.end_pushdown_predicate,
+        node_property_loader,
+    )
+    if start_rows is None or middle_rows is None:
+        return None
+    start_ids = start_rows[core._binding_column_name(start.variable, core._NODE_ID_FIELD)]
+    middle_ids = middle_rows[core._binding_column_name(first.end_variable, core._NODE_ID_FIELD)]
+    end_ids = end[core._binding_column_name(second.end_variable, core._NODE_ID_FIELD)]
+    del start_rows, middle_rows, end
     prefixes = _oriented_edges(state, first_step, first, adjacency_loader, start_ids)
     prefixes = prefixes.filter(
         pc.and_(
@@ -99,30 +225,66 @@ def try_aggregate_two_hop_path(
     weights = pc.filter(weights, live)
     end_index = pc.filter(end_index, live)
 
-    result: dict[str, Any] = {}
-    for item, column in zip(items, columns, strict=True):
-        if item.count_all:
-            result[item.expression] = pc.sum(weights).as_py() or 0
-        elif column is None:
-            return None  # Preserve the regular executor's unknown-binding diagnostic.
-        else:
-            values = pc.take(column, end_index)
-            if item.aggregate == "count":
-                result[item.expression] = (
-                    pc.sum(pc.filter(weights, pc.is_valid(values))).as_py() or 0
-                )
-            else:
-                # Integer Arrow sums and multiplication have the same wraparound semantics.
-                result[item.expression] = pc.sum(
-                    pc.multiply(weights, pc.cast(values, pa.int64()))
-                ).as_py()
-    return QueryResult(tuple(item.expression for item in items), (result,))
+    return projection, columns, weights, end_index
 
 
-def _node_ids(nodes: pa.Table, pattern: core.NodePattern) -> pa.ChunkedArray:
-    bindings = core._node_binding_table(nodes, pattern.variable, requested_fields=set())
-    matched = core._apply_node_pattern_filter(bindings, pattern)
-    return matched[core._binding_column_name(pattern.variable, core._NODE_ID_FIELD)]
+def _direct_node_property(field: str) -> bool:
+    return (
+        field not in {"id", "keys", "labels", "node_id"}
+        and not field.startswith("__")
+        and core._decode_function_field(field) is None
+    )
+
+
+def _filtered_nodes(
+    nodes: pa.Table,
+    pattern: core.NodePattern,
+    requested_fields: set[str] | None,
+    pushdown_predicate: object,
+    loader: core.PropertyTableLoader | None,
+) -> pa.Table | None:
+    """Apply eligible comparisons to each node once, before extending paths."""
+    predicate = cast(core.WherePredicate | None, pushdown_predicate)
+    conjuncts = core._flatten_and_predicates(predicate) if predicate is not None else ()
+    comparisons = list(pattern.properties.items())
+    for conjunct in conjuncts:
+        if (
+            not isinstance(conjunct, core.Comparison | core.NullPredicate)
+            or conjunct.variable != pattern.variable
+            or not _direct_node_property(conjunct.field)
+        ):
+            return None
+        if isinstance(conjunct, core.Comparison):
+            if conjunct.left_expression is not None:
+                return None
+            comparisons.append((conjunct.field, conjunct.value))
+    if any(
+        not _direct_node_property(field)
+        or type(value) not in {bool, int, str, type(None)}
+        or (type(value) is int and not -(2**63) <= value < 2**63)
+        for field, value in comparisons
+    ):
+        return None
+
+    # An unchecked comparison on the property side could evaluate rows the
+    # original traversal would never reach.
+    scan_pattern = replace(pattern, properties={}) if pattern.properties else pattern
+    bindings = core._node_binding_table(
+        nodes,
+        pattern.variable,
+        requested_fields=requested_fields,
+        pattern=scan_pattern,
+        node_property_loader=loader,
+    )
+    for field, value in comparisons:
+        column = core._resolve_table_field_array(bindings, variable=pattern.variable, field=field)
+        if column is None or pa.types.is_null(column.type) or value is None:
+            continue
+        if column.type != pa.scalar(value).type or core._has_encoded_values(column):
+            return None
+    return core._apply_where_predicate_table(
+        core._apply_node_pattern_filter(bindings, pattern), predicate
+    )
 
 
 def _oriented_edges(

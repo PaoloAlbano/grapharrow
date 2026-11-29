@@ -1289,13 +1289,28 @@ class CypherQueryUseCase:
         if endpoint_range_result is not None:
             return endpoint_range_result
 
-        logical_plan = (
-            _build_match_logical_plan(query)
-            if _cypher_planner_enabled()
-            and not _predicate_has_exists_pattern(query.where_predicate)
-            else None
-        )
-        if logical_plan is not None:
+        logical_plan = None
+        late_fields: set[str] = set()
+        if _cypher_planner_enabled() and not _predicate_has_exists_pattern(query.where_predicate):
+            scan_query = query
+            if (
+                query.limit is not None
+                and query.order_by is not None
+                and limit_optimizations_enabled()
+            ):
+                from grapharrow.use_cases.cypher_traversal_projection import (
+                    split_terminal_projection,
+                )
+
+                scan_query, late_fields = split_terminal_projection(query)
+            logical_plan = _build_match_logical_plan(scan_query)
+        if logical_plan is not None and (
+            isinstance(logical_plan.root, AggregateCountPlan) and logical_plan.root.grouping_items
+        ):
+            grouped = self._try_execute_grouped_traversal_aggregate(logical_plan.root, query)
+            if grouped is not None:
+                return grouped
+        elif logical_plan is not None:
             with self._graph_service.borrow_tabular_state(
                 include_edges=_match_requires_edges(query.patterns, query.where_predicate),
             ) as state:
@@ -1306,9 +1321,23 @@ class CypherQueryUseCase:
                 if planned.query_result is not None:
                     return cast(QueryResult, planned.query_result)
                 assert planned.table is not None
+                table = planned.table
+                if late_fields:
+                    from grapharrow.use_cases.cypher_traversal_projection import (
+                        load_terminal_projection,
+                    )
+
+                    path = cast(PathPattern, query.patterns[0])
+                    table = load_terminal_projection(
+                        table,
+                        state.node_table,
+                        path.steps[-1].node,
+                        late_fields,
+                        self._node_property_loader_for_state(state),
+                    )
                 return self._finalize_table_query_result(
                     query.return_items,
-                    planned.table,
+                    table,
                     distinct=False if planned.planned_distinct else query.distinct,
                     order_by=None if planned.planned_order_window else query.order_by,
                     skip=None if planned.planned_order_window else query.skip,
@@ -1330,6 +1359,25 @@ class CypherQueryUseCase:
             limit=query.limit,
             arrow=arrow,
         )
+
+    def _try_execute_grouped_traversal_aggregate(
+        self, plan: AggregateCountPlan, query: CompiledMatchQuery
+    ) -> QueryResult | None:
+        from grapharrow.use_cases.cypher_traversal_aggregate import try_group_two_hop_path
+
+        with self._graph_service.borrow_tabular_state() as state:
+            grouped = try_group_two_hop_path(
+                plan,
+                state,
+                adjacency_loader=self._adjacency_loader_for_state(state),
+                node_property_loader=self._node_property_loader_for_state(state),
+            )
+        if grouped is None:
+            return None
+        windowed = self._apply_result_window(
+            grouped, order_by=query.order_by, skip=query.skip, limit=query.limit
+        )
+        return _build_grouped_aggregate_query_result(query.return_items, windowed)
 
     def _try_execute_distinct_endpoint_range_match(
         self,
@@ -8338,9 +8386,13 @@ def _build_match_logical_plan(query: CompiledMatchQuery) -> MatchLogicalPlan | N
         root = FilterPlan(input=root, predicate=residual_predicate)
 
     if _contains_aggregates(query.return_items):
-        if _grouping_items_for_aggregate_return(query.return_items):
-            return None
-        if (
+        grouping = _grouping_items_for_aggregate_return(query.return_items)
+        if grouping:
+            from grapharrow.use_cases.cypher_traversal_aggregate import supports_two_hop_grouping
+
+            if query.distinct or not supports_two_hop_grouping(root, grouping):
+                return None
+        elif (
             query.distinct
             or query.order_by is not None
             or query.skip is not None
@@ -8349,12 +8401,13 @@ def _build_match_logical_plan(query: CompiledMatchQuery) -> MatchLogicalPlan | N
             return None
         root = AggregateCountPlan(
             input=root,
-            return_items=cast(tuple[object, ...], query.return_items),
+            return_items=_aggregate_return_items(query.return_items),
+            grouping_items=grouping,
         )
         return MatchLogicalPlan(
             root=root,
             planned_order_window=False,
-            debug_name="match-aggregate-count",
+            debug_name="match-traversal-aggregate" if grouping else "match-aggregate-count",
         )
 
     if query.distinct:

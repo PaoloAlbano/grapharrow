@@ -26,13 +26,14 @@ from grapharrow.use_cases.cypher_pipeline import (
     ReadRuntime,
     Stage,
 )
+from grapharrow.use_cases.cypher_plan import AggregateCountPlan
 from grapharrow.use_cases.cypher_window import (
     limit_optimizations_enabled,
     safe_to_defer,
     variables,
     window_value,
 )
-from grapharrow.use_cases.graph import GraphStateUseCase, QueryResult
+from grapharrow.use_cases.graph import GraphStateUseCase, GraphTransactionUseCase, QueryResult
 
 
 class UnsupportedColumnar(Exception):
@@ -322,6 +323,99 @@ def _plain_projection(stage: ProjectionStage) -> bool:
         and stage.skip is None
         and stage.limit is None
     )
+
+
+def _plan_traversal_with_count(query: ReadQuery) -> core.CompiledMatchQuery | None:
+    """Recognize a grouped terminal count followed by scalar projections."""
+    if len(query.branches) != 1:
+        return None
+    branch = query.branches[0]
+    if branch.initial_scope or len(branch.stages) < 3:
+        return None
+    match, grouped, *tail = branch.stages
+    if (
+        not isinstance(match, MatchStage)
+        or match.optional
+        or match.paths
+        or len(match.patterns) != 1
+        or not isinstance(path := match.patterns[0], core.PathPattern)
+        or len(path.steps) != 2
+        or not isinstance(grouped, ProjectionStage)
+        or grouped.distinct
+        or not _plain_projection(replace(grouped, predicate=None))
+        or any(not isinstance(stage, ProjectionStage) for stage in tail)
+    ):
+        return None
+    predicate = grouped.predicate
+    if predicate is not None and (
+        not safe_to_defer(predicate) or not variables(predicate).issubset(dict(grouped.items))
+    ):
+        return None
+    terminal = path.steps[-1].node.variable
+    returns = []
+    for name, expression in grouped.items:
+        count = expression.kind == "aggregate"
+        if count:
+            if expression.value != ("count", False):
+                return None
+            if not expression.arguments:
+                returns.append(core.ReturnItem(name, "", None, aggregate="count", count_all=True))
+                continue
+            expression = expression.arguments[0]
+        if (
+            expression.kind != "property"
+            or expression.arguments != (Expression("variable", terminal),)
+            or expression.value in {"id", "keys", "labels", "node_id"}
+            or expression.value.startswith("__")
+        ):
+            return None
+        returns.append(
+            core.ReturnItem(name, terminal, expression.value, aggregate="count" if count else None)
+        )
+    if not any(item.aggregate is not None for item in returns) or all(
+        item.aggregate is not None for item in returns
+    ):
+        return None
+    where = (
+        _lower_traversal_node_filter(
+            match.predicate, {path.start.variable, *(step.node.variable for step in path.steps)}
+        )
+        if match.predicate is not None
+        else None
+    )
+    return core.CompiledMatchQuery(
+        patterns=(path,),
+        where_predicate=where,
+        return_items=tuple(returns),
+        distinct=False,
+        order_by=None,
+        skip=None,
+        limit=None,
+    )
+
+
+def _lower_traversal_node_filter(
+    expression: Expression, node_variables: set[str]
+) -> core.WherePredicate:
+    """Translate the same direct node comparisons supported by the weighted plan."""
+    if expression.kind == "and":
+        return core.AndPredicate(
+            tuple(
+                _lower_traversal_node_filter(child, node_variables)
+                for child in expression.arguments
+            )
+        )
+    bindings = variables(expression)
+    if len(bindings) != 1 or not bindings.issubset(node_variables):
+        raise UnsupportedColumnar
+    (variable,) = bindings
+    predicates = scan_predicates(expression, variable)
+    if len(predicates) != 1:
+        raise UnsupportedColumnar
+    (predicate,) = predicates
+    if predicate.operator in {"is_null", "is_not_null"}:
+        return core.NullPredicate(variable, predicate.column, predicate.operator == "is_null")
+    return core.Comparison(variable, predicate.column, predicate.operator, predicate.value)
 
 
 def _count_alias(stage: Stage) -> str | None:
@@ -653,10 +747,15 @@ class ColumnarReadRuntime:
 
     def execute(self, query: ReadQuery) -> QueryResult | None:
         graph = self.runtime.executor._graph_service
-        if not isinstance(graph, GraphStateUseCase):
-            return None
         try:
-            if core._cypher_planner_enabled():
+            planner_enabled = core._cypher_planner_enabled()
+            if planner_enabled:
+                traversal_count = _plan_traversal_with_count(query)
+                if traversal_count is not None:
+                    return self._execute_traversal_with_count(graph, traversal_count, query)
+            if not isinstance(graph, GraphStateUseCase):
+                return None
+            if planner_enabled:
                 expansion = _plan_selective_expansion(query)
                 if expansion is not None:
                     return self._execute_expansion(graph, expansion)
@@ -699,6 +798,45 @@ class ColumnarReadRuntime:
             return QueryResult(query.columns or (), tuple(rows))
         except (UnsupportedColumnar, pa.ArrowException, OverflowError, TypeError, ValueError):
             return None
+
+    def _execute_traversal_with_count(
+        self,
+        graph: GraphStateUseCase | GraphTransactionUseCase,
+        match: core.CompiledMatchQuery,
+        query: ReadQuery,
+    ) -> QueryResult:
+        from grapharrow.use_cases.cypher_traversal_aggregate import try_group_two_hop_path
+
+        logical = core._build_match_logical_plan(match)
+        if logical is None or not isinstance(plan := logical.root, AggregateCountPlan):
+            raise UnsupportedColumnar
+        executor = self.runtime.executor
+        with graph.borrow_tabular_state() as state:
+            grouped = try_group_two_hop_path(
+                plan,
+                state,
+                adjacency_loader=executor._adjacency_loader_for_state(state),
+                node_property_loader=executor._node_property_loader_for_state(state),
+            )
+            if grouped is None:
+                raise UnsupportedColumnar
+            self.runtime._snapshot = state.snapshot
+            aggregate_stage, *tail = query.branches[0].stages[1:]
+            assert isinstance(aggregate_stage, ProjectionStage)
+            aliases = tuple(
+                (name, Expression("variable", name)) for name, _ in aggregate_stage.items
+            )
+            result = core._build_grouped_aggregate_query_result(match.return_items, grouped)
+            rows = self.runtime.project(
+                replace(aggregate_stage, items=aliases), list(result.rows), {}
+            )
+            for stage in tail:
+                assert isinstance(stage, ProjectionStage)
+                rows = self.runtime.project(stage, rows, {})
+            columns = query.columns or ()
+            return QueryResult(
+                columns, tuple({name: row[name] for name in columns} for row in rows)
+            )
 
     def _execute_distinct_count(
         self, graph: GraphStateUseCase, query: core.CompiledMatchQuery, name: str

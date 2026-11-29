@@ -1,16 +1,22 @@
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from grapharrow.app import build_application
+from grapharrow.app import GraphArrowApplication, build_application
 from grapharrow.config import GraphArrowSettings
 from grapharrow.domain.records import EdgeRecord, NodeRecord
+from grapharrow.use_cases import cypher as core
 from grapharrow.use_cases import cypher_traversal_aggregate as traversal
+from grapharrow.use_cases import cypher_traversal_projection as projection
+from grapharrow.use_cases.cypher_pipeline import ReadRuntime
 
 NODES = (
     NodeRecord(3, ("Node", "Start"), {"score": 8, "ratio": 0.75}),
-    NodeRecord(9, ("Node", "Finish"), {"score": -3, "ratio": 1.5}),
-    NodeRecord(42, ("Node", "Finish"), {"score": 5, "ratio": 0.5}),
+    NodeRecord(9, ("Node", "Finish"), {"score": -3, "ratio": 1.5, "bucket": "blue"}),
+    NodeRecord(
+        42, ("Node", "Finish"), {"score": 5, "ratio": 0.5, "bucket": "blue", "active": True}
+    ),
     NodeRecord(97, ("Node", "Finish"), {}),
 )
 EDGES = (
@@ -78,16 +84,219 @@ def test_two_hop_aggregation_preserves_float_and_distinct_fallbacks(
     assert [run(query) for query in queries] == expected
 
 
-def test_two_hop_aggregation_reads_pending_transaction_changes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("backend", ["native", "delta"])
+def test_grouped_two_hop_aggregates_preserve_nulls_and_apply_the_result_window(
+    tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if backend == "delta":
+        pytest.importorskip("deltalake")
+    app = build_application(tmp_path / "db", settings=GraphArrowSettings(storage_backend=backend))
+    graph = app.use_cases.graph
+    graph.publish_records(previous_state=graph.load_state(), new_nodes=NODES, new_edges=EDGES)
+    run = app.use_cases.cypher.execute
+    path = "MATCH (a:Start)-[:LINK]->(b:Node)-[:LINK|ALSO]->(c:Finish) "
+    projection = (
+        "RETURN c.bucket AS bucket, count(*) AS paths, count(c.score) AS values, "
+        "sum(c.score) AS total"
+    )
+    queries = (
+        path + projection + " ORDER BY bucket",
+        path + projection + " ORDER BY paths DESC, bucket SKIP 1 LIMIT 1",
+        path.replace(":Start", ":Missing") + projection + " ORDER BY bucket",
+        path + "RETURN c.absent AS bucket, count(*) AS paths",
+        path + "RETURN c.bucket AS bucket, c.active AS active, count(c) AS paths "
+        "ORDER BY bucket, active",
+    )
+
+    with monkeypatch.context() as patch:
+
+        def reject_path_bindings(*args: object, **kwargs: object) -> None:
+            pytest.fail("Grouped traversal must reduce the paths before constructing bindings.")
+
+        patch.setattr(app.use_cases.cypher, "_match_rows", reject_path_bindings)
+        actual = [run(query).rows for query in queries]
+    assert actual[0] == (
+        {"bucket": "blue", "paths": 6, "values": 6, "total": -2},
+        {"bucket": None, "paths": 2, "values": 0, "total": None},
+    )
+    assert actual[1] == (actual[0][1],)
+    assert actual[2] == ()
+    assert actual[3] == ({"bucket": None, "paths": 8},)
+    assert actual[4] == (
+        {"bucket": "blue", "active": True, "paths": 2},
+        {"bucket": "blue", "active": None, "paths": 4},
+        {"bucket": None, "active": None, "paths": 2},
+    )
+
+    monkeypatch.setattr(traversal, "try_group_two_hop_path", lambda *args, **kwargs: None)
+    assert [run(query).rows for query in queries] == actual
+
+
+def test_grouped_two_hop_aggregates_preserve_unsupported_key_and_value_types(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = build_application(tmp_path / "db")
+    graph = app.use_cases.graph
+    graph.publish_records(previous_state=graph.load_state(), new_nodes=NODES, new_edges=EDGES)
+    run = app.use_cases.cypher.execute
+    path = "MATCH (:Start)-[:LINK]->(b:Node)-[:LINK|ALSO]->(c:Finish) "
+    queries = (
+        path + "RETURN c.ratio AS key, count(*) AS paths ORDER BY key",
+        path + "RETURN c.bucket AS key, sum(c.ratio) AS paths ORDER BY key",
+        path + "RETURN b.score AS key, count(*) AS paths ORDER BY key",
+    )
+
+    def reject_weighted_expansion(*args: object, **kwargs: object) -> None:
+        pytest.fail("Unsupported grouping must be rejected before starting a weighted expansion.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(traversal, "_oriented_edges", reject_weighted_expansion)
+        actual = [run(query) for query in queries]
+    monkeypatch.setattr(traversal, "try_group_two_hop_path", lambda *args, **kwargs: None)
+    assert [run(query) for query in queries] == actual
+
+
+def test_two_hop_aggregation_reads_pending_transaction_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from grapharrow import Database
 
     database = Database(tmp_path / "db")
     with database.write_transaction() as session:
-        session.query("CREATE (:Start)-[:R]->(:Middle)-[:R]->(:End {score:4})")
-        query = (
-            "MATCH (:Start)-[:R]->(:Middle)-[:R]->(c:End) "
-            "RETURN count(*) AS paths, sum(c.score) AS total"
-        )
+        session.query("CREATE (:Start)-[:R]->(:Middle)-[:R]->(:End {score:4, bucket:'old'})")
+        path = "MATCH (:Start)-[:R]->(:Middle)-[:R]->(c:End) "
+        query = path + "RETURN count(*) AS paths, sum(c.score) AS total"
+        grouped = path + "RETURN c.bucket AS bucket, count(*) AS paths, sum(c.score) AS total"
+        with_count = path + "WITH c.bucket AS bucket, count(c.score) AS paths RETURN bucket, paths"
         assert session.query(query).rows == ({"paths": 1, "total": 4},)
-        session.query("MATCH (c:End) SET c.score = -2")
+        assert session.query(grouped).rows == ({"bucket": "old", "paths": 1, "total": 4},)
+        session.query("MATCH (c:End) SET c.score = -2, c.bucket = 'new'")
         assert session.query(query).rows == ({"paths": 1, "total": -2},)
+        assert session.query(grouped).rows == ({"bucket": "new", "paths": 1, "total": -2},)
+        with monkeypatch.context() as patch:
+
+            def reject_path_rows(*args: object, **kwargs: object) -> None:
+                pytest.fail("WITH should aggregate directly over the transaction's bindings.")
+
+            patch.setattr(ReadRuntime, "match", reject_path_rows)
+            assert session.query(with_count).rows == ({"bucket": "new", "paths": 1},)
+
+
+@pytest.fixture(params=["native", "delta"])
+def traversal_app(tmp_path: Path, request: pytest.FixtureRequest) -> GraphArrowApplication:
+    if request.param == "delta":
+        pytest.importorskip("deltalake")
+    app = build_application(
+        tmp_path / "db", settings=GraphArrowSettings(storage_backend=request.param)
+    )
+    graph = app.use_cases.graph
+    nodes = tuple(
+        replace(
+            node, properties=node.properties | {"payload": [1, 2] if node.node_id == 9 else [3]}
+        )
+        if node.node_id in {9, 42}
+        else node
+        for node in NODES
+    )
+    graph.publish_records(previous_state=graph.load_state(), new_nodes=nodes, new_edges=EDGES)
+    return app
+
+
+def test_two_hop_aggregates_apply_node_filters_before_counting_paths(
+    traversal_app: GraphArrowApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cypher = traversal_app.use_cases.cypher
+    path = "MATCH (a:Start)-[:LINK]->(b:Node)-[:LINK|ALSO]->(c:Finish) "
+    grouped = " RETURN c.bucket AS bucket, count(*) AS paths, sum(c.score) AS total ORDER BY bucket"
+    queries = (
+        path + "WHERE c.active = true AND c.score IS NOT NULL" + grouped,
+        path + "WHERE c.active IS NULL" + grouped,
+        path + "WHERE b.score < 0 AND c.score > 0 RETURN count(*) AS paths",
+        path + "WHERE c.unstored IS NULL RETURN count(*) AS paths",
+    )
+
+    with monkeypatch.context() as patch:
+
+        def reject_path_bindings(*args: object, **kwargs: object) -> None:
+            pytest.fail("A local node filter should keep the weighted traversal.")
+
+        patch.setattr(cypher, "_match_rows", reject_path_bindings)
+        patch.setattr(cypher._tabular, "inner_join", reject_path_bindings)
+        actual = [cypher.execute(query).rows for query in queries]
+    assert actual == [
+        ({"bucket": "blue", "paths": 2, "total": 10},),
+        ({"bucket": "blue", "paths": 4, "total": -12}, {"bucket": None, "paths": 2, "total": None}),
+        ({"paths": 2},),
+        ({"paths": 8},),
+    ]
+    monkeypatch.setattr(traversal, "try_group_two_hop_path", lambda *args, **kwargs: None)
+    monkeypatch.setattr(traversal, "try_aggregate_two_hop_path", lambda *args, **kwargs: None)
+    assert [cypher.execute(query).rows for query in queries] == actual
+
+
+def test_two_hop_with_counts_group_before_evaluating_following_projections(
+    traversal_app: GraphArrowApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = traversal_app.use_cases.cypher.execute
+    path = "MATCH (:Start)-[:LINK]->(:Node)-[:LINK|ALSO]->(c:Finish) "
+    aggregate = "WITH c.bucket AS bucket, count(*) AS paths, count(c.score) AS values "
+    queries = (
+        path + aggregate + "WHERE paths > 2 RETURN bucket, paths, values",
+        path + aggregate + "WHERE paths > 1 RETURN bucket, paths ORDER BY bucket SKIP 1 LIMIT 1",
+        path
+        + "WHERE c.active = true AND c.score IS NOT NULL "
+        + aggregate
+        + "RETURN bucket, paths",
+        path.replace(":Start", ":Missing") + aggregate + "RETURN bucket, paths",
+    )
+    with monkeypatch.context() as patch:
+
+        def reject_path_rows(*args: object, **kwargs: object) -> None:
+            pytest.fail("WITH should receive groups without evaluating row-based MATCH.")
+
+        patch.setattr(ReadRuntime, "match", reject_path_rows)
+        actual = [run(query).rows for query in queries]
+    assert actual == [
+        ({"bucket": "blue", "paths": 6, "values": 6},),
+        ({"bucket": None, "paths": 2},),
+        ({"bucket": "blue", "paths": 2},),
+        (),
+    ]
+    monkeypatch.setenv("GRAPHARROW_DISABLE_CYPHER_COLUMNAR", "1")
+    assert [run(query).rows for query in queries] == actual
+
+
+def test_ordered_two_hop_window_loads_only_the_selected_terminal_bindings(
+    traversal_app: GraphArrowApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = traversal_app.use_cases.cypher.execute
+    path = "MATCH (a:Start)-[:LINK]->(b:Node)-[:LINK|ALSO]->(c:Finish) "
+    items = "RETURN c.score AS score, c.payload AS payload, c.unstored AS missing "
+    query = path + items + "ORDER BY id(a), id(b), id(c) SKIP 2 LIMIT 3"
+    other = path + items + "ORDER BY c.score LIMIT 2"
+    load = core._node_binding_table
+    fetched = []
+
+    def observe(nodes, variable, **kwargs):
+        if variable == "c" and "payload" in (kwargs.get("requested_fields") or ()):
+            ids = kwargs.get("candidate_ids")
+            fetched.append(None if ids is None else ids.to_pylist())
+        return load(nodes, variable, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(core, "_node_binding_table", observe)
+        actual = run(query).rows
+        assert fetched == [[9, 42]]
+        fallback = run(other).rows
+        assert len(fetched) == 2 and fetched[-1] != [9, 42]
+    monkeypatch.setattr(projection, "split_terminal_projection", lambda query: (query, set()))
+    assert (
+        run(query).rows
+        == actual
+        == (
+            {"score": -3, "payload": [1, 2], "missing": None},
+            {"score": -3, "payload": [1, 2], "missing": None},
+            {"score": 5, "payload": [3], "missing": None},
+        )
+    )
+    assert run(other).rows == fallback
