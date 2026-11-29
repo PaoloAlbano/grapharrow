@@ -13,6 +13,7 @@ class NodeScanPlan:
     properties: dict[str, object]
     requested_fields: set[str] | None
     pushdown_predicate: object | None = None
+    compact_bindings: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +33,7 @@ class ExpandPlan:
     end_requested_fields: set[str] | None
     edge_pushdown_predicate: object | None = None
     end_pushdown_predicate: object | None = None
+    compact_bindings: bool = False
 
 
 @dataclass(frozen=True, slots=True)

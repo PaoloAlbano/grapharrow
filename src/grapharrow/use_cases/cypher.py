@@ -1503,7 +1503,7 @@ class CypherQueryUseCase:
                 ),
                 pattern,
             )
-            return _apply_where_predicate_table(
+            scanned = _apply_where_predicate_table(
                 scanned,
                 cast(WherePredicate | None, plan.pushdown_predicate),
                 nodes=state.node_table,
@@ -1513,6 +1513,16 @@ class CypherQueryUseCase:
                 node_property_loader=node_property_loader,
                 edge_property_loader=edge_property_loader,
             )
+            if plan.compact_bindings:
+                scanned = _drop_unused_binding_fields(
+                    scanned,
+                    plan.variable,
+                    plan.requested_fields,
+                    "labels",
+                    _ENTITY_ID_FIELD,
+                    "__join_id",
+                )
+            return scanned
         if isinstance(plan, ExpandPlan):
             input_table = self._execute_logical_plan_node(
                 plan.input,
@@ -1545,28 +1555,36 @@ class CypherQueryUseCase:
                 node_property_loader=node_property_loader,
                 edge_property_loader=edge_property_loader,
             )
-            current_edge_key = (
-                f"{plan.edge_variable}.source"
-                if plan.direction == "outgoing"
-                else f"{plan.edge_variable}.target"
+            if plan.compact_bindings:
+                edge_table = _drop_unused_binding_fields(
+                    edge_table, plan.edge_variable, plan.edge_requested_fields, "type"
+                )
+            current_endpoint, next_endpoint = (
+                ("source", "target") if plan.direction == "outgoing" else ("target", "source")
             )
-            next_edge_key = (
-                f"{plan.edge_variable}.target"
-                if plan.direction == "outgoing"
-                else f"{plan.edge_variable}.source"
-            )
+            current_edge_key = _binding_column_name(plan.edge_variable, current_endpoint)
+            next_edge_key = _binding_column_name(plan.edge_variable, next_endpoint)
             prefix_key = _binding_column_name(plan.start_variable, _NODE_ID_FIELD)
+            restore_endpoint = (
+                not plan.compact_bindings
+                or plan.edge_requested_fields is None
+                or current_endpoint in plan.edge_requested_fields
+            )
+            # Label-only constraints can be checked on the destination before
+            # the join. Inline property comparisons keep their existing timing.
+            filter_destination = plan.compact_bindings and not step.node.properties
 
             def join_edges(prefixes: pa.Table, edges: pa.Table) -> pa.Table:
                 matched = self._tabular.inner_join(
                     prefixes, edges, left_keys=prefix_key, right_keys=current_edge_key
                 )
-                matched = _ensure_edge_source_column(
-                    matched,
-                    edge_prefix=plan.edge_variable,
-                    source_variable=plan.start_variable,
-                    endpoint="source" if plan.direction == "outgoing" else "target",
-                )
+                if restore_endpoint:
+                    matched = _ensure_edge_source_column(
+                        matched,
+                        edge_prefix=plan.edge_variable,
+                        source_variable=plan.start_variable,
+                        endpoint=current_endpoint,
+                    )
                 return _filter_reused_relationships_in_fixed_path(
                     matched,
                     current_edge_prefix=plan.edge_variable,
@@ -1580,7 +1598,13 @@ class CypherQueryUseCase:
                     left_keys=next_edge_key,
                     right_keys=_binding_column_name(plan.end_variable, "__join_id"),
                 )
-                return _apply_node_pattern_filter(joined, step.node)
+                if not filter_destination:
+                    joined = _apply_node_pattern_filter(joined, step.node)
+                if plan.compact_bindings:
+                    joined = _drop_unused_binding_fields(
+                        joined, plan.edge_variable, plan.edge_requested_fields, next_endpoint
+                    )
+                return joined
 
             window = terminal_projection.window if terminal_projection is not None else None
             batches = None
@@ -1609,6 +1633,13 @@ class CypherQueryUseCase:
             )
             if terminal_projection is not None and terminal_projection.reuse_binding:
                 next_nodes = terminal_projection.detach(next_nodes)
+            if filter_destination:
+                next_nodes = _apply_node_pattern_filter(next_nodes, step.node)
+            if plan.compact_bindings:
+                unused = ("labels", _ENTITY_ID_FIELD) if filter_destination else (_ENTITY_ID_FIELD,)
+                next_nodes = _drop_unused_binding_fields(
+                    next_nodes, plan.end_variable, plan.end_requested_fields, *unused
+                )
             if (
                 batches is not None
                 and terminal_projection is not None
@@ -8420,6 +8451,7 @@ def _build_match_logical_plan(query: CompiledMatchQuery) -> MatchLogicalPlan | N
         pushed_pattern,
         required_fields,
         where_predicate=residual_predicate,
+        compact_bindings=isinstance(pushed_pattern, PathPattern),
     )
     if root is None:
         return None
@@ -8784,6 +8816,7 @@ def _build_match_scan_plan(
     required_fields: Mapping[str, set[str]],
     *,
     where_predicate: WherePredicate | None = None,
+    compact_bindings: bool = False,
 ) -> LogicalPlan | None:
     """Build the intermediate plan, table, or result used by later stages."""
     if isinstance(pattern, NodePattern):
@@ -8797,18 +8830,33 @@ def _build_match_scan_plan(
                 pattern.variable,
             ),
         )
+    compact_bindings = compact_bindings and not any(
+        isinstance(value, PropertyReferenceValue)
+        for properties in (
+            pattern.start.properties,
+            *(step.node.properties for step in pattern.steps),
+            *(step.properties for step in pattern.steps),
+        )
+        for value in properties.values()
+    )
+
+    def requested_node_fields(variable: str) -> set[str] | None:
+        fields = _requested_fields_for_variable(required_fields, variable)
+        if compact_bindings and fields and fields.intersection({"type", "keys", "__join_id"}):
+            # These names can consult entity metadata or overlap edge bindings.
+            fields.add("labels")
+        return fields
+
     root: LogicalPlan = NodeScanPlan(
         variable=pattern.start.variable,
         labels=pattern.start.labels,
         properties=pattern.start.properties,
-        requested_fields=_requested_fields_for_variable(
-            required_fields,
-            pattern.start.variable,
-        ),
+        requested_fields=requested_node_fields(pattern.start.variable),
         pushdown_predicate=_pushdown_predicate_for_bound_variable(
             where_predicate,
             pattern.start.variable,
         ),
+        compact_bindings=compact_bindings,
     )
     seen_variables = {pattern.start.variable}
     seen_edge_variables: tuple[str, ...] = ()
@@ -8823,6 +8871,9 @@ def _build_match_scan_plan(
             return None
         seen_variables.add(edge_variable)
         seen_variables.add(step.node.variable)
+        edge_fields = _requested_fields_for_edge_step(required_fields, edge_variable, step)
+        if compact_bindings and edge_fields and "keys" in edge_fields:
+            edge_fields.add("type")
         root = ExpandPlan(
             input=root,
             start_variable=current_variable,
@@ -8832,18 +8883,11 @@ def _build_match_scan_plan(
             rel_type=step.rel_type,
             rel_type_alternatives=step.rel_type_alternatives,
             edge_properties=step.properties,
-            edge_requested_fields=_requested_fields_for_edge_step(
-                required_fields,
-                edge_variable,
-                step,
-            ),
+            edge_requested_fields=edge_fields,
             end_variable=step.node.variable,
             end_labels=step.node.labels,
             end_properties=step.node.properties,
-            end_requested_fields=_requested_fields_for_variable(
-                required_fields,
-                step.node.variable,
-            ),
+            end_requested_fields=requested_node_fields(step.node.variable),
             edge_pushdown_predicate=_pushdown_predicate_for_bound_variable(
                 where_predicate,
                 edge_variable,
@@ -8852,6 +8896,7 @@ def _build_match_scan_plan(
                 where_predicate,
                 step.node.variable,
             ),
+            compact_bindings=compact_bindings,
         )
         seen_edge_variables = (*seen_edge_variables, edge_variable)
         current_variable = step.node.variable
@@ -9276,6 +9321,9 @@ def _collect_required_fields_from_predicate(
         return
     if isinstance(predicate, simple_predicates):
         _add_required_field(required, predicate.variable, predicate.field)
+        return
+    if isinstance(predicate, LabelPredicate):
+        _add_required_field(required, predicate.variable, "labels")
         return
     if isinstance(predicate, ExistsPatternPredicate):
         for pattern in predicate.patterns:
@@ -10508,6 +10556,15 @@ def _is_edge_binding_table(table: pa.Table, variable: str) -> bool:
     return _binding_column_name(variable, "type") in table.column_names
 
 
+def _has_entity_binding(table: pa.Table, variable: str) -> bool:
+    """Recognize an entity whose descriptive columns may have been pruned."""
+    return (
+        _is_node_binding_table(table, variable)
+        or _is_edge_binding_table(table, variable)
+        or _resolve_table_field_array(table, variable=variable, field=_ENTITY_ID_FIELD) is not None
+    )
+
+
 def _apply_set_items_to_table(
     table: pa.Table,
     set_items: tuple[SetItem, ...],
@@ -11488,7 +11545,7 @@ def _project_bound_field_values_from_table(
     """Project bindings into the columns or values needed by the next step."""
     column = _resolve_table_field_array(table, variable=variable, field=field)
     if column is None:
-        if _is_node_binding_table(table, variable) or _is_edge_binding_table(table, variable):
+        if _has_entity_binding(table, variable):
             return [None] * table.num_rows
         source_column = _binding_column_name(variable, field)
         raise QueryError(f"RETURN references an unknown binding: {source_column}")
@@ -11911,8 +11968,8 @@ def _ensure_order_column(
             if node_id_column in table.column_names:
                 return table, node_id_column
         if column_name not in table.column_names:
-            if (
-                _is_node_binding_table(table, variable) or _is_edge_binding_table(table, variable)
+            if _has_entity_binding(
+                table, variable
             ) and field not in _reserved_property_fields_for_table(table, variable):
                 # A missing user property sorts as null; it is never an entity identity.
                 return table.append_column(column_name, pa.nulls(table.num_rows)), column_name
@@ -12450,6 +12507,21 @@ def _requested_fields_for_edge_step(
     merged = set(base_fields or set())
     merged.update(step.properties)
     return merged
+
+
+def _drop_unused_binding_fields(
+    table: pa.Table, variable: str, requested: set[str] | None, *fields: str
+) -> pa.Table:
+    """Remove metadata once matching no longer needs it."""
+    if requested is None:
+        return table
+    columns = [
+        name
+        for field in fields
+        if field not in requested
+        and (name := _binding_column_name(variable, field)) in table.column_names
+    ]
+    return table.drop_columns(columns) if columns else table
 
 
 def _project_public_pattern_columns(

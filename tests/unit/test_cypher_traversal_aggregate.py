@@ -370,3 +370,67 @@ def test_ordered_two_hop_expansion_bounds_join_batches(
     assert joined_rows == [8]
     monkeypatch.setattr(projection, "split_terminal_projection", lambda query: (query, None))
     assert run(windows[0]).rows == mixed
+
+
+def test_fixed_hop_joins_prune_unused_metadata_without_losing_bindings(
+    traversal_app: GraphArrowApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = traversal_app.use_cases.cypher
+    run = executor.execute
+    run("MATCH (c:Finish) SET c.type = 'terminal'")
+    run("MATCH ()-[s:ALSO]->() SET s.__id = 123")
+    path = "MATCH (a:Start)-[r:LINK]->(b:Node)-[s:LINK|ALSO]->(c:Finish) "
+    narrow = path + "RETURN c.score AS score ORDER BY id(c)"
+    queries = (
+        narrow,
+        path + "RETURN count(DISTINCT c.score) AS scores",
+        path + "WHERE b:Finish RETURN labels(b) AS labels, type(s) AS kind, "
+        "r.source AS source, s.target AS target ORDER BY id(r), id(s)",
+        path + "RETURN a, s, c.unstored AS missing ORDER BY s.unstored, id(r), id(s)",
+        "MATCH (a:Node)<-[r:LINK]-(b:Node)-[s:LINK]->(c:Finish) "
+        "RETURN id(r) AS first, id(s) AS second, c.unstored AS missing "
+        "ORDER BY r.unstored, id(r), id(s)",
+        path + "WHERE b:Finish RETURN c.score AS score ORDER BY id(c)",
+        path.rstrip() + "-[t:LINK|ALSO]->(d:Node) "
+        "RETURN id(r) AS first, id(s) AS second, id(t) AS third, d.score AS score "
+        "ORDER BY id(r), id(s), id(t)",
+        path + "RETURN c.type AS kind ORDER BY c.source, id(c)",
+    )
+    join = executor._tabular.inner_join
+    second_hop = []
+
+    def observe(left, right, **kwargs):
+        if kwargs["left_keys"] == "b.__id":
+            second_hop.append((set(left.column_names), set(right.column_names)))
+        return join(left, right, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(executor._tabular, "inner_join", observe)
+        actual = run(narrow).rows
+    assert len(second_hop) == 1
+    prefixes, edges = second_hop[0]
+    assert prefixes == {"a.__id", "r.__entity_id", "b.__id"}
+    assert edges == {"s.__entity_id", "s.source", "s.target"}
+    assert actual == tuple({"score": score} for score in (-3, -3, -3, -3, 5, 5, None, None))
+    expected = [run(query).rows for query in queries]
+    assert expected[1] == ({"scores": 2},)
+    assert expected[2][0] == {
+        "labels": ["Node", "Finish"],
+        "kind": "LINK",
+        "source": 3,
+        "target": 9,
+    }
+    assert all(row["first"] != row["second"] for row in expected[4])
+    assert expected[5] == actual
+    assert expected[6] and all(
+        len({row["first"], row["second"], row["third"]}) == 3 for row in expected[6]
+    )
+    assert expected[7] == ({"kind": "terminal"},) * 8
+    build = core._build_match_scan_plan
+
+    def unpruned(*args, **kwargs):
+        kwargs["compact_bindings"] = False
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(core, "_build_match_scan_plan", unpruned)
+    assert [run(query).rows for query in queries] == expected
