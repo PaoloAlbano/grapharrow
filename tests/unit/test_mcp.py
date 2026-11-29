@@ -137,6 +137,18 @@ def test_mcp_query_enforces_hop_guardrail(tmp_path: Path, query: str) -> None:
         )
 
 
+def test_mcp_counts_an_unconstrained_existence_witness_as_one_hop(tmp_path: Path) -> None:
+    interface = create_mcp_cypher_interface(tmp_path / "db")
+    interface.write_cypher(query="CREATE (:A)-[:R]->(:B)-[:R]->(:C)")
+    assert interface.query(
+        query="MATCH (n:A) WHERE (n)-[:R*]->() RETURN count(n) AS n",
+        max_hops=1,
+    )["rows"] == [{"n": 1}]
+    with pytest.raises(QueryError) as error:
+        interface.query(query="MATCH (n:A) WHERE (n)-[:R*]->(:C) RETURN n", max_hops=1)
+    assert error.value.detail == "UnboundedTraversal"
+
+
 def test_mcp_returns_schema_constraints_and_indexes(tmp_path: Path) -> None:
     interface = create_mcp_interface(tmp_path / "example-db")
     interface.grapharrow.repositories.catalog.write(

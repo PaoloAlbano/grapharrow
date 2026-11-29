@@ -28,6 +28,8 @@ _TableKey: TypeAlias = tuple[
         "edge_range_group",
         "edge_topology_range",
         "edge_topology_range_group",
+        "edge_range_endpoints",
+        "edge_range_neighbors",
         "edge_range_properties",
         "edge_property_payloads",
     ],

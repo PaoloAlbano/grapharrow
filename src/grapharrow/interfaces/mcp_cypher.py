@@ -15,7 +15,7 @@ from grapharrow.core.errors import QueryError, TransactionError
 from grapharrow.domain import DatasetFile
 from grapharrow.interfaces.cypher_guard import query_requires_write
 from grapharrow.repositories.graph import _rel_type_from_edge_property_file
-from grapharrow.use_cases.cypher import _compile_range_literal
+from grapharrow.use_cases.cypher import _compile_range_literal, _has_free_pattern_predicate_endpoint
 from grapharrow.use_cases.cypher_expression import rule
 from grapharrow.use_cases.cypher_pipeline import walk
 
@@ -105,11 +105,16 @@ class GraphArrowMcpCypherInterface:
             if rule(node) not in {"oC_PatternElement", "oC_RelationshipsPattern"}:
                 continue
             longest = 0
+            single_hop_existence = _has_free_pattern_predicate_endpoint(node)
             for chain in node.oC_PatternElementChain():
                 detail = chain.oC_RelationshipPattern().oC_RelationshipDetail()
                 bounds = None if detail is None else detail.oC_RangeLiteral()
                 try:
-                    _, upper = _compile_range_literal(bounds, allow_ranged_bindings=True)
+                    _, upper = _compile_range_literal(
+                        bounds,
+                        allow_ranged_bindings=True,
+                        single_hop_existence=single_hop_existence,
+                    )
                 except QueryError as error:
                     error.phase = "compile"
                     raise

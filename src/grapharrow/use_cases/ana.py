@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from copy import deepcopy
 from threading import RLock
 from typing import Any
@@ -22,6 +22,7 @@ from grapharrow.app import GraphArrowApplication
 from grapharrow.core import property_codec
 from grapharrow.core.errors import StorageError
 from grapharrow.repositories import GraphRepository
+from grapharrow.storage.delta_graph import DeltaGraphStore
 from grapharrow.use_cases import ana_patterns, ana_roles, ana_search
 from grapharrow.use_cases.ana_edge_statistics import schema_property_type as _property_type
 from grapharrow.use_cases.ana_node_lookup import AnaNodeLookup
@@ -37,8 +38,8 @@ from grapharrow.use_cases.ana_schema_cache import SnapshotSchema
 from grapharrow.use_cases.graph import GraphTabularState
 
 _MAX_SCHEMA_LABEL_PAIRS = 1_048_576
-_MAX_NATIVE_EXPAND_SOURCES = 32
-_MAX_NATIVE_EXPAND_EDGES = 32_768
+_MAX_SELECTIVE_EXPAND_SOURCES = 32
+_MAX_SELECTIVE_EXPAND_EDGES = 32_768
 
 
 class GraphArrowAgentBackend(AnaRuntime):
@@ -58,12 +59,16 @@ class GraphArrowAgentBackend(AnaRuntime):
         self._application = application
         self._edge_topology_only = application.settings.storage_backend == "delta"
         store = application.repositories.graph
-        self._native_expand_store = (
-            store
-            if application.settings.ana_native_lazy_edges_enabled
-            and isinstance(store, GraphRepository)
-            else None
-        )
+        self._lazy_expand_store: DeltaGraphStore | GraphRepository | None = None
+        if (
+            isinstance(store, GraphRepository)
+            and application.settings.ana_native_lazy_edges_enabled
+        ):
+            self._lazy_expand_store = store
+        elif (
+            isinstance(store, DeltaGraphStore) and application.settings.ana_delta_lazy_edges_enabled
+        ):
+            self._lazy_expand_store = store
         self._call_edges: pa.Table | None = None
         self._schema_entry = schema_entry
         self._closed = False
@@ -80,7 +85,7 @@ class GraphArrowAgentBackend(AnaRuntime):
         with application.storage_backend.snapshot_open_guard():
             self._snapshot_state: GraphTabularState | None = leases.enter_context(
                 graph.borrow_tabular_state(
-                    include_edges=self._native_expand_store is None,
+                    include_edges=self._lazy_expand_store is None,
                     edge_topology_only=self._edge_topology_only,
                 )
             )
@@ -98,11 +103,15 @@ class GraphArrowAgentBackend(AnaRuntime):
         self._schema_snapshot: SnapshotSchema | None = None
         self._schema_view: dict[str, Any] | None = None
         self._eager_relationship_types: tuple[str, ...] | None = None
-        if self._edge_topology_only:
+        if isinstance(self._lazy_expand_store, DeltaGraphStore):
+            self._eager_relationship_types = self._lazy_expand_store.relationship_types(
+                state.snapshot
+            )
+        elif self._edge_topology_only:
             self._eager_relationship_types = tuple(
                 pc.unique(state.edge_table["rel_type"]).to_pylist()
             )
-        elif self._native_expand_store is None:
+        elif self._lazy_expand_store is None:
             schema = self._get_snapshot_schema()
             self._schema_snapshot = schema
             self._schema_view = deepcopy(schema.schema)
@@ -453,19 +462,15 @@ class GraphArrowAgentBackend(AnaRuntime):
         self, rel_type: str, *, properties: bool = False
     ) -> ana_patterns.TraversalScan:
         """Prepare the scan fallback once per expansion or pattern hop."""
-        if properties:
-            edges = self._edges_with_properties()
-        elif self._native_expand_store is not None:
-            graph = self._application.use_cases.graph
-            with graph.borrow_edge_table(self._state.snapshot, topology_only=True) as edges:
-                return ana_patterns.TraversalScan.for_relationship(edges, rel_type)
-        else:
-            edges = self._state.edge_table
-        if self._adjacency is not None:
-            return ana_patterns.TraversalScan(edges, None)
-        if not properties:
-            edges = edges.select(["edge_id", "rel_type", "src_id", "dst_id"])
-        return ana_patterns.TraversalScan.for_relationship(edges, rel_type)
+        source = (
+            nullcontext(self._edges_with_properties()) if properties else self._borrow_topology()
+        )
+        with source as edges:
+            if self._adjacency is not None:
+                return ana_patterns.TraversalScan(edges, None)
+            if not properties:
+                edges = edges.select(["edge_id", "rel_type", "src_id", "dst_id"])
+            return ana_patterns.TraversalScan.for_relationship(edges, rel_type)
 
     def _edges_for_sources(
         self,
@@ -502,8 +507,8 @@ class GraphArrowAgentBackend(AnaRuntime):
         direction = str(args.get("direction", "out"))
         if direction not in {"in", "out", "both"}:
             raise ValueError(f"Unsupported direction: {direction}")
-        native_store = self._native_expand_store
-        if native_store is None and rel_type not in self._relationship_types:
+        expand_store = self._lazy_expand_store
+        if expand_store is None and rel_type not in self._relationship_types:
             raise ValueError(f"Unknown relationship_type {rel_type!r}")
         limit = _int_arg(args, "limit", 10000, min_value=1)
         page_size = _int_arg(args, "page_size", 2000, min_value=1)
@@ -527,17 +532,17 @@ class GraphArrowAgentBackend(AnaRuntime):
         )
         max_batch_rows = max(1024, limit)
         indexed_candidates = None
-        if native_store is not None:
+        if expand_store is not None:
             frontier = tuple(sorted(set(node_ids))) if targets else ()
-            if len(frontier) <= _MAX_NATIVE_EXPAND_SOURCES:
-                indexed_candidates = native_store.select_adjacency(
+            if len(frontier) <= _MAX_SELECTIVE_EXPAND_SOURCES:
+                indexed_candidates = expand_store.select_adjacency(
                     self._state.snapshot,
                     rel_type,
                     frontier,
                     source_columns,
-                    max_rows=_MAX_NATIVE_EXPAND_EDGES,
+                    max_rows=_MAX_SELECTIVE_EXPAND_EDGES,
                 )
-            if indexed_candidates is None and not native_store.has_relationship_type(
+            if indexed_candidates is None and not expand_store.has_relationship_type(
                 self._state.snapshot, rel_type
             ):
                 raise ValueError(f"Unknown relationship type: {rel_type!r}")
@@ -701,12 +706,19 @@ class GraphArrowAgentBackend(AnaRuntime):
     def _edges_with_properties(self) -> pa.Table:
         if self._call_edges is not None:
             return self._call_edges
-        if not self._edge_topology_only and self._native_expand_store is None:
+        if not self._edge_topology_only and self._lazy_expand_store is None:
             return self._state.edge_table
         with self._application.use_cases.graph.borrow_edge_table(self._state.snapshot) as edges:
-            if self._native_expand_store is not None and self._new_projection_labels is not None:
+            if self._lazy_expand_store is not None and self._new_projection_labels is not None:
                 self._call_edges = edges
             return edges
+
+    def _borrow_topology(self) -> AbstractContextManager[pa.Table]:
+        if self._lazy_expand_store is None:
+            return nullcontext(self._state.edge_table)
+        return self._application.use_cases.graph.borrow_edge_table(
+            self._state.snapshot, topology_only=True
+        )
 
     def _edge_properties_for_ids(self, edge_ids: set[int]) -> dict[int, str]:
         rows = self._application.repositories.graph.load_edge_property_payloads(
@@ -745,19 +757,20 @@ class GraphArrowAgentBackend(AnaRuntime):
             node_labels = nodes["labels"].to_pylist()
             node_properties = self._discover_node_properties(node_labels)
 
-        edges = (
-            self._state.edge_table
-            if self._native_expand_store is None
-            else self._edges_with_properties()
+        source = (
+            nullcontext(self._edges_with_properties())
+            if isinstance(self._lazy_expand_store, GraphRepository)
+            else self._borrow_topology()
         )
-        patterns = _arrow_label_relationships(nodes, edges)
-        if patterns is None:
-            if node_labels is None:
-                node_labels = nodes["labels"].to_pylist()
-            labels_by_id = dict(zip(nodes["node_id"].to_pylist(), node_labels, strict=True))
-            patterns = _python_label_relationships(
-                labels_by_id, edges["rel_type"].to_pylist(), edges
-            )
+        with source as edges:
+            patterns = _arrow_label_relationships(nodes, edges)
+            if patterns is None:
+                if node_labels is None:
+                    node_labels = nodes["labels"].to_pylist()
+                labels_by_id = dict(zip(nodes["node_id"].to_pylist(), node_labels, strict=True))
+                patterns = _python_label_relationships(
+                    labels_by_id, edges["rel_type"].to_pylist(), edges
+                )
 
         statistics = self._application._ana_schema_cache.edge_statistics
         sources = self._application.repositories.graph.edge_property_sources(

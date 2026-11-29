@@ -2630,6 +2630,98 @@ def test_delta_pinned_read_view_survives_head_advance_and_releases(
 
 
 @pytest.mark.parametrize(
+    ("delta_database", "incremental"), [("local", False), ("s3", True)], indirect=["delta_database"]
+)
+def test_delta_lazy_expand_reuses_unchanged_endpoint_ranges(
+    delta_database: tuple[str | Path, GraphArrowSettings],
+    incremental: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from grapharrow.domain.records import EdgeRecord, NodeRecord
+    from grapharrow.storage.delta_graph import DeltaGraphStore
+
+    path, settings = delta_database
+    settings = settings.model_copy(
+        update={
+            "ana_delta_lazy_edges_enabled": True,
+            "delta_incremental_refresh_enabled": incremental,
+            "delta_managed_retention": True,
+            "edge_parquet_range_size": 2,
+        }
+    )
+    writer = build_application(path, settings=settings)
+    graph = writer.use_cases.graph
+    graph.publish_records(
+        previous_state=graph.load_state(),
+        new_nodes=tuple(
+            NodeRecord(i, ("Seed", "Node") if i == 1 else ("Node",), {"name": f"node{i}"})
+            for i in range(1, 8)
+        ),
+        new_edges=(
+            EdgeRecord(1, "LINK", 1, 3, {}),
+            EdgeRecord(2, "LINK", 1, 2, {}),
+            EdgeRecord(3, "LINK", 2, 7, {}),
+            EdgeRecord(4, "LINK", 7, 2, {}),
+            EdgeRecord(5, "OTHER", 2, 7, {}),
+            EdgeRecord(6, "LINK", 7, 2, {}),
+            EdgeRecord(7, "LINK", 4, 1, {}),
+            EdgeRecord(8, "LINK", 1, 1, {}),
+        ),
+    )
+    reader = build_application(path, settings=settings)
+    store = reader.repositories.graph
+    assert isinstance(store, DeltaGraphStore)
+    read = store._read_partition
+    scans: list[tuple[str, tuple[str, ...]]] = []
+
+    def record(snapshot_id: SnapshotId, partition: str, columns: list[str], expression: object):
+        if partition.startswith("edges"):
+            scans.append((partition, tuple(columns)))
+        return read(snapshot_id, partition, columns, expression)
+
+    def expand(backend: GraphArrowAgentBackend, direction: str, *, rel_type: str = "LINK"):
+        source = backend.call("node_scan", {"label": "Seed", "limit": 1})["handle"]
+        result = backend.call(
+            "expand",
+            {
+                "from": source,
+                "source": "seed",
+                "relationship_type": rel_type,
+                "target_label": "Node",
+                "direction": direction,
+            },
+        )
+        return backend.call("fetch", {"from": result["handle"]})["rows"]
+
+    def read_counts() -> tuple[int, int]:
+        endpoint_reads = sum(columns == ("src_id", "dst_id") for _, columns in scans)
+        return endpoint_reads, len(scans) - endpoint_reads
+
+    monkeypatch.setattr(store, "_read_partition", record)
+    with GraphArrowAgentBackend(reader) as pinned:
+        assert scans == []
+        assert expand(pinned, "both") == [["node3"], ["node2"], ["node4"], ["node1"]]
+        assert read_counts() == (4, 2)
+        scans.clear()
+        assert expand(pinned, "out") == [["node3"], ["node2"], ["node1"]]
+        assert expand(pinned, "in") == [["node4"], ["node1"]]
+        assert expand(pinned, "both", rel_type="OTHER") == []
+        assert read_counts() == (0, 5)
+        with pytest.raises(ValueError, match="Unknown relationship type"):
+            expand(pinned, "out", rel_type="UNKNOWN")
+
+        writer.use_cases.cypher.execute("MATCH ()-[r:LINK]->() WHERE id(r) = 2 DELETE r")
+        scans.clear()
+        with GraphArrowAgentBackend(reader) as current:
+            assert expand(current, "out") == [["node3"], ["node1"]]
+            assert read_counts() == (1, 1)
+            assert current.call("schema_overview", {})["relationship_types"] == ["LINK", "OTHER"]
+        scans.clear()
+        assert expand(pinned, "out") == [["node3"], ["node2"], ["node1"]]
+        assert read_counts() == (0, 0)
+
+
+@pytest.mark.parametrize(
     ("delta_database", "width"),
     [("local", 2), ("local", 0), ("s3", 2)],
     indirect=["delta_database"],

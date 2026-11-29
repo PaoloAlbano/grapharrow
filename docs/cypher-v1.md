@@ -316,6 +316,13 @@ Fixed-hop and bounded variable-length traversal enforce relationship
 uniqueness within the supported pattern execution. Typed traversal can use
 derived adjacency datasets for outgoing and incoming access.
 
+A boolean path predicate with a free, unconstrained endpoint can answer
+whether any matching edge exists, for example
+`MATCH (n) WHERE (n)-[:KNOWS* {since: 2026}]->() RETURN n`.
+The predicate needs a single matching edge, so it also accepts `*..` and
+`*1..` in that form. General path enumeration requires an explicit upper
+bound of at most five hops.
+
 A fixed-length pattern can bind a path in `MATCH`, `OPTIONAL MATCH`, `CREATE`
 or `MERGE`:
 

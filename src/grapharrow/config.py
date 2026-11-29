@@ -64,6 +64,10 @@ class GraphArrowSettings(BaseSettings):
         default=False,
         description="Defer Native ANA edge reads and scan adjacency for selective expand.",
     )
+    ana_delta_lazy_edges_enabled: bool = Field(
+        default=False,
+        description="Defer Delta ANA edge reads and index range endpoints for selective expand.",
+    )
     ana_read_cache_enabled: bool = Field(default=False)
     ana_read_cache_max_bytes_per_session: int = Field(default=4 * 1024 * 1024, ge=1024)
     ana_adjacency_index_max_bytes_per_session: int = Field(default=8 * 1024 * 1024, ge=0)

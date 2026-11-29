@@ -2286,6 +2286,63 @@ def test_match_rejects_ranges_without_an_upper_bound(tmp_path: Path, bounds: str
             session.query(f"MATCH (a)-[:KNOWS{bounds}]->(b) RETURN a, b")
 
 
+@pytest.mark.parametrize(
+    ("pattern", "names"),
+    [
+        ("(n)-[:R* {year: 1988}]->()", ["A", "B"]),
+        ("(n)<-[:R*.. {year: 1988}]-()", ["B", "C"]),
+        ("()-[:R*1.. {year: 1988}]-(n)", ["A", "B", "C"]),
+    ],
+)
+def test_pattern_predicate_uses_one_edge_when_the_other_endpoint_is_free(
+    tmp_path: Path, pattern: str, names: list[str]
+) -> None:
+    with Database(tmp_path / "db").write_transaction() as session:
+        session.query(
+            "CREATE (:Node {name:'A'})-[:R {year:1988}]->(:Node {name:'B'})"
+            "-[:R {year:1988}]->(:Node {name:'C'})"
+            "-[:R {year:1989}]->(:Node {name:'D'})"
+        )
+        result = session.query(
+            f"MATCH (n:Node) WHERE {pattern} RETURN n.name AS name ORDER BY name"
+        )
+    assert result.rows == tuple({"name": name} for name in names)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "(a)-[:R*]->(b)",
+        "(a)-[:R*]->(:Target)",
+        "(a)-[:R*]->({name: 'end'})",
+        "(a)-[:R*]->()-[:S]->()",
+        "(a)-[:R*2..]->()",
+    ],
+)
+def test_pattern_predicate_rejects_unsupported_unbounded_searches(
+    tmp_path: Path, pattern: str
+) -> None:
+    with Database(tmp_path / "db").read_transaction() as session:
+        with pytest.raises(QueryError) as error:
+            session.query(f"MATCH (a), (b) WHERE {pattern} RETURN count(*)")
+    assert error.value.detail == "UnboundedTraversal"
+
+
+def test_bounded_path_checks_relationship_properties_on_each_hop(tmp_path: Path) -> None:
+    with Database(tmp_path / "db").write_transaction() as session:
+        session.query(
+            "CREATE (:Start)-[:R {year:1988}]->()-[:R {year:1988}]->()"
+            "-[:R {year:1989}]->()-[:R {year:1988}]->()"
+            "-[:R {year:1988}]->()-[:R {year:1988}]->()"
+        )
+        assert session.query(
+            "MATCH p = (:Start)-[:R*1..5 {year:1988}]->() RETURN length(p) AS hops ORDER BY hops"
+        ).rows == ({"hops": 1}, {"hops": 2})
+        assert session.query(
+            "MATCH p = (:Start)-[:R*1..5]->() RETURN length(p) AS hops ORDER BY hops"
+        ).rows == tuple({"hops": hops} for hops in range(1, 6))
+
+
 def test_match_rejects_variable_length_relationships_above_five_hops(tmp_path: Path) -> None:
     database = Database(tmp_path / "example-db")
 

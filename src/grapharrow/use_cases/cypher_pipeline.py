@@ -658,11 +658,12 @@ class ReadCompiler:
 
         patterns_list: list[core.CompiledPattern] = []
         paths = []
-        parts = (
-            [(pattern.oC_RelationshipsPattern(), pattern.oC_Variable())]
-            if rule(pattern) == "oC_PatternComprehension"
-            else _pattern_parts(pattern)
-        )
+        if rule(pattern) == "oC_PatternComprehension":
+            parts = [(pattern.oC_RelationshipsPattern(), pattern.oC_Variable())]
+        elif rule(pattern) == "oC_PatternPredicate":
+            parts = [(pattern.oC_RelationshipsPattern(), None)]
+        else:
+            parts = _pattern_parts(pattern)
         if any(alias is not None for _, alias in parts):
             self.validate_path_bindings(parts, scope)
         multiple_paths = sum(bool(element.oC_PatternElementChain()) for element, _ in parts) > 1
@@ -1060,19 +1061,7 @@ class ReadCompiler:
             stage, visible = self.match(node.oC_Pattern(), node.oC_Where(), False, scope)
             stages.append(stage)
         else:
-            from grapharrow.adapters.opencypher import parse_cypher
-
-            fragment = parse_cypher("MATCH " + node.getText() + " RETURN 1")
-            match = (
-                fragment.oC_Statement()
-                .oC_Query()
-                .oC_RegularQuery()
-                .oC_SingleQuery()
-                .oC_SinglePartQuery()
-                .oC_ReadingClause(0)
-                .oC_Match()
-            )
-            stage, visible = self.match(match.oC_Pattern(), None, False, scope)
+            stage, visible = self.match(node, None, False, scope)
             if visible.keys() - scope.keys():
                 raise QueryError.syntax(
                     "Pattern predicates cannot introduce named variables", "UndefinedVariable"

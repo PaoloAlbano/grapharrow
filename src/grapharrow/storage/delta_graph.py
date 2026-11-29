@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable
 from contextlib import AbstractContextManager, ExitStack
@@ -40,6 +41,9 @@ from grapharrow.storage.contracts import EdgePropertySource
 _EDGE_RANGE_GROUP_SIZE = 32
 _MIN_GROUPED_EDGE_RANGES = 4 * _EDGE_RANGE_GROUP_SIZE
 _EDGE_PROPERTY_COLUMNS = ["rel_type", "properties_json"]
+_ENDPOINT_COLUMNS = ["src_id", "dst_id"]
+_MAX_INDEXED_ENDPOINT_RANGES = 256
+_ENDPOINT_RANGE_SAMPLE = 4
 
 
 def dataset_ref(
@@ -63,6 +67,15 @@ def _snapshot_id(file: DatasetFile) -> SnapshotId:
 
 def _edge_partition(bucket: int) -> str:
     return f"edges-{bucket:020d}"
+
+
+def _contains_endpoint(table: pa.Table, column: str, node_ids: tuple[int, ...]) -> bool:
+    values = table[column].chunk(0).values.to_numpy(zero_copy_only=True)
+    for node_id in node_ids:
+        index = bisect_left(values, node_id)
+        if index != len(values) and values[index] == node_id:
+            return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,6 +262,104 @@ class DeltaGraphStore:
             .cast(schema)
             .sort_by([("edge_id", "ascending")])
         )
+
+    @staticmethod
+    def relationship_types(snapshot: SnapshotManifest) -> tuple[str, ...]:
+        """Get observed relationship types from the captured graph metadata."""
+        return tuple(_name(file) for file in snapshot.adjacency_by_source)
+
+    def has_relationship_type(self, snapshot: SnapshotManifest, rel_type: str) -> bool:
+        return rel_type in self.relationship_types(snapshot)
+
+    def select_adjacency(
+        self,
+        snapshot: SnapshotManifest,
+        rel_type: str,
+        node_ids: tuple[int, ...],
+        columns: tuple[str, ...],
+        *,
+        max_rows: int,
+    ) -> pa.Table | None:
+        """Read matching immutable ranges for a small ANA frontier."""
+        schema = ADJACENCY_BY_SOURCE_SCHEMA
+        if not self.has_relationship_type(snapshot, rel_type):
+            return None
+        if not node_ids:
+            return schema.empty_table()
+        ranges = self._edge_ranges(snapshot.snapshot_id)
+        if not self._filter_pushdown_enabled or not 1 < len(ranges) <= _MAX_INDEXED_ENDPOINT_RANGES:
+            return None
+        if (
+            self._snapshot_tables.project_cached(("edge_topology", snapshot.edges), schema.names)
+            is not None
+        ):
+            return None
+        rows_per_range = [sum(file.row_count for file in item.files) for item in ranges]
+        # Each distinct endpoint takes at most eight bytes. Reserve half of
+        # the shared cache for the node and edge tables used by other tools.
+        estimate = 16 * sum(rows_per_range) + sum(2048 + 512 * len(item.files) for item in ranges)
+        if any(rows <= 0 for rows in rows_per_range) or estimate > (
+            self._snapshot_tables.max_bytes // 2
+        ):
+            return None
+        selected = []
+        for i, item in enumerate(ranges, start=1):
+            with self._snapshot_tables.borrow(
+                ("edge_range_endpoints", item.files),
+                partial(self._load_range_endpoints, snapshot.snapshot_id, item),
+            ) as endpoints:
+                if any(_contains_endpoint(endpoints, column, node_ids) for column in columns):
+                    selected.append(item)
+            # A frontier present in every sampled range is likely to be
+            # cheaper to scan once, especially with a cold index.
+            if i == len(selected) == _ENDPOINT_RANGE_SAMPLE or 2 * len(selected) > len(ranges):
+                return None
+        expression = ds.field(columns[0]).isin(node_ids)
+        if len(columns) == 2:
+            expression = expression | ds.field(columns[1]).isin(node_ids)
+        expression = (ds.field("rel_type") == rel_type) & expression
+        tables = []
+        matched = 0
+        # Query identity is based on immutable files, so readers of adjacent
+        # snapshots can share the same small, filtered projection.
+        suffix = "/".join((quote(rel_type, safe=""), *columns, ",".join(map(str, node_ids))))
+        for item in selected:
+            key = tuple(
+                DatasetFile(f"{file.path}#{suffix}", file.row_count, file.kind)
+                for file in item.files
+            )
+            with self._snapshot_tables.borrow(
+                ("edge_range_neighbors", key),
+                partial(
+                    self._read_partition,
+                    snapshot.snapshot_id,
+                    item.partition,
+                    schema.names,
+                    expression,
+                ),
+            ) as rows:
+                table = rows.cast(schema)
+            matched += table.num_rows
+            if matched > max_rows:
+                return None
+            if table.num_rows:
+                tables.append(table)
+        if not tables:
+            return schema.empty_table()
+        return pa.concat_tables(tables).sort_by([("edge_id", "ascending")])
+
+    def _load_range_endpoints(self, snapshot_id: SnapshotId, item: DeltaEdgeRange) -> pa.Table:
+        cached = self._snapshot_tables.project_cached(
+            ("edge_topology_range", item.files), _ENDPOINT_COLUMNS
+        )
+        if cached is None:
+            cached = self._read_partition(snapshot_id, item.partition, _ENDPOINT_COLUMNS, None)
+        columns = []
+        for name in _ENDPOINT_COLUMNS:
+            distinct = pc.drop_null(pc.unique(cached[name]))
+            sorted_ids = pc.take(distinct, pc.sort_indices(distinct))
+            columns.append(pa.ListArray.from_arrays([0, len(sorted_ids)], sorted_ids))
+        return pa.Table.from_arrays(columns, names=_ENDPOINT_COLUMNS)
 
     def _nodes_for_label(self, file: DatasetFile, columns: list[str]) -> pa.Table:
         nodes = self._read_partition(_snapshot_id(file), "nodes", columns, None)

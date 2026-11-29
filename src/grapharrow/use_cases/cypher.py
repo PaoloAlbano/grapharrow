@@ -4581,6 +4581,26 @@ def _compile_merge_actions(
     return tuple(on_create_items), tuple(on_match_items)
 
 
+def _has_free_pattern_predicate_endpoint(
+    element: CypherParser.OC_PatternElementContext | CypherParser.OC_RelationshipsPatternContext,
+) -> bool:
+    """A one-step boolean pattern can use the first matching edge as a witness."""
+    if not isinstance(element.parentCtx, CypherParser.OC_PatternPredicateContext):
+        return False
+    chains = element.oC_PatternElementChain()
+    if len(chains) != 1:
+        return False
+    detail = chains[0].oC_RelationshipPattern().oC_RelationshipDetail()
+    if detail is None or detail.oC_Variable() is not None:
+        return False
+    return any(
+        endpoint.oC_Variable() is None
+        and endpoint.oC_NodeLabels() is None
+        and endpoint.oC_Properties() is None
+        for endpoint in (element.oC_NodePattern(), chains[0].oC_NodePattern())
+    )
+
+
 def _compile_pattern_element(
     element_ctx: CypherParser.OC_PatternElementContext
     | CypherParser.OC_RelationshipsPatternContext
@@ -4617,6 +4637,7 @@ def _compile_pattern_element(
     if not chains:
         return start_node
 
+    single_hop_existence = _has_free_pattern_predicate_endpoint(element_ctx)
     steps: list[RelationshipStep] = []
     for chain_ctx in chains:
         relationship_pattern = chain_ctx.oC_RelationshipPattern()
@@ -4628,6 +4649,7 @@ def _compile_pattern_element(
                 allow_variable=allow_relationship_variables,
                 allow_bidirectional=allow_bidirectional,
                 allow_ranged_bindings=allow_ranged_bindings,
+                single_hop_existence=single_hop_existence,
                 defer_unbounded=defer_unbounded,
             )
         )
@@ -4713,6 +4735,7 @@ def _compile_relationship_pattern(
     allow_variable: bool,
     allow_bidirectional: bool,
     allow_ranged_bindings: bool = False,
+    single_hop_existence: bool = False,
     defer_unbounded: Callable[[QueryError], None] | None = None,
 ) -> tuple[str | None, str | None, tuple[str, ...], dict[str, object], str, int, int]:
     """Compile this Cypher fragment into the internal structures used later."""
@@ -4751,7 +4774,9 @@ def _compile_relationship_pattern(
     properties = compile_properties(detail.oC_Properties())
     try:
         min_hops, max_hops = _compile_range_literal(
-            detail.oC_RangeLiteral(), allow_ranged_bindings=allow_ranged_bindings
+            detail.oC_RangeLiteral(),
+            allow_ranged_bindings=allow_ranged_bindings,
+            single_hop_existence=single_hop_existence,
         )
     except QueryError as error:
         if defer_unbounded is None or error.detail != "UnboundedTraversal":
@@ -4773,6 +4798,7 @@ def _compile_range_literal(
     range_ctx: CypherParser.OC_RangeLiteralContext | None,
     *,
     allow_ranged_bindings: bool = False,
+    single_hop_existence: bool = False,
 ) -> tuple[int, int]:
     """Compile this Cypher fragment into the internal structures used later."""
     if range_ctx is None:
@@ -4803,6 +4829,8 @@ def _compile_range_literal(
         return min_hops, max_hops
 
     if re.fullmatch(r"\*(?:\d*\.\.)?", text):
+        if single_hop_existence and text in {"*", "*..", "*1.."}:
+            return 1, 1
         raise QueryError(
             "Only exact or fully bounded variable-length relationships are supported for now.",
             category="UnsupportedFeature",

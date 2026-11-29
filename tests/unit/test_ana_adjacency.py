@@ -265,7 +265,7 @@ def test_lazy_native_expand_falls_back_for_unsupported_adjacency(
             lambda: replace(snapshot, adjacency_by_source=()),
         )
     else:
-        monkeypatch.setattr(ana, "_MAX_NATIVE_EXPAND_EDGES", 1)
+        monkeypatch.setattr(ana, "_MAX_SELECTIVE_EXPAND_EDGES", 1)
     with GraphArrowAgentBackend(app) as backend:
         assert backend._state.edge_table.num_rows == 0
         seed = backend.call("node_search", {"label": "Company", "value": "Acme"})
