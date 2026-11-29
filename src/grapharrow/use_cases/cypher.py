@@ -10,7 +10,7 @@ import re
 from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Any, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.compute as pc  # type: ignore[import-untyped]
@@ -63,6 +63,9 @@ from grapharrow.use_cases.graph import (
     QueryResult,
 )
 from grapharrow.use_cases.indexes import IndexCatalogUseCase
+
+if TYPE_CHECKING:
+    from grapharrow.use_cases.cypher_traversal_projection import TerminalProjection
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _WINDOW_PARAMETER_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+)")
@@ -1290,7 +1293,7 @@ class CypherQueryUseCase:
             return endpoint_range_result
 
         logical_plan = None
-        late_fields: set[str] = set()
+        terminal_projection = None
         if _cypher_planner_enabled() and not _predicate_has_exists_pattern(query.where_predicate):
             scan_query = query
             if (
@@ -1302,7 +1305,7 @@ class CypherQueryUseCase:
                     split_terminal_projection,
                 )
 
-                scan_query, late_fields = split_terminal_projection(query)
+                scan_query, terminal_projection = split_terminal_projection(query)
             logical_plan = _build_match_logical_plan(scan_query)
         if logical_plan is not None and (
             isinstance(logical_plan.root, AggregateCountPlan) and logical_plan.root.grouping_items
@@ -1317,22 +1320,18 @@ class CypherQueryUseCase:
                 planned = self._execute_match_logical_plan(
                     logical_plan,
                     state=state,
+                    terminal_projection=terminal_projection,
                 )
                 if planned.query_result is not None:
                     return cast(QueryResult, planned.query_result)
                 assert planned.table is not None
                 table = planned.table
-                if late_fields:
-                    from grapharrow.use_cases.cypher_traversal_projection import (
-                        load_terminal_projection,
-                    )
-
+                if terminal_projection is not None:
                     path = cast(PathPattern, query.patterns[0])
-                    table = load_terminal_projection(
+                    table = terminal_projection.restore(
                         table,
                         state.node_table,
                         path.steps[-1].node,
-                        late_fields,
                         self._node_property_loader_for_state(state),
                     )
                 return self._finalize_table_query_result(
@@ -1423,6 +1422,7 @@ class CypherQueryUseCase:
         include_edges: bool = True,
         state: GraphTabularState | None = None,
         scan_adjacency: bool = False,
+        terminal_projection: TerminalProjection | None = None,
     ) -> MatchLogicalPlanResult:
         """Execute this query shape and return the result needed by the caller."""
         if state is None:
@@ -1466,6 +1466,7 @@ class CypherQueryUseCase:
             adjacency_loader=adjacency_loader,
             edge_property_loader=edge_property_loader,
             node_property_loader=node_property_loader,
+            terminal_projection=terminal_projection,
         )
         return MatchLogicalPlanResult(
             table=table,
@@ -1482,6 +1483,7 @@ class CypherQueryUseCase:
         adjacency_loader: Callable[[str], pa.Table] | None,
         edge_property_loader: PropertyTableLoader | None,
         node_property_loader: PropertyTableLoader | None,
+        terminal_projection: TerminalProjection | None = None,
     ) -> pa.Table:
         """Execute this query shape and return the result needed by the caller."""
         if isinstance(plan, NodeScanPlan):
@@ -1553,27 +1555,50 @@ class CypherQueryUseCase:
                 if plan.direction == "outgoing"
                 else f"{plan.edge_variable}.source"
             )
-            matched = self._tabular.inner_join(
-                input_table,
-                edge_table,
-                left_keys=_binding_column_name(plan.start_variable, _NODE_ID_FIELD),
-                right_keys=current_edge_key,
-            )
-            matched = _ensure_edge_source_column(
-                matched,
-                edge_prefix=plan.edge_variable,
-                source_variable=plan.start_variable,
-                endpoint="source" if plan.direction == "outgoing" else "target",
-            )
-            matched = _filter_reused_relationships_in_fixed_path(
-                matched,
-                current_edge_prefix=plan.edge_variable,
-                previous_edge_prefixes=plan.previous_edge_variables,
-            )
+            prefix_key = _binding_column_name(plan.start_variable, _NODE_ID_FIELD)
+
+            def join_edges(prefixes: pa.Table, edges: pa.Table) -> pa.Table:
+                matched = self._tabular.inner_join(
+                    prefixes, edges, left_keys=prefix_key, right_keys=current_edge_key
+                )
+                matched = _ensure_edge_source_column(
+                    matched,
+                    edge_prefix=plan.edge_variable,
+                    source_variable=plan.start_variable,
+                    endpoint="source" if plan.direction == "outgoing" else "target",
+                )
+                return _filter_reused_relationships_in_fixed_path(
+                    matched,
+                    current_edge_prefix=plan.edge_variable,
+                    previous_edge_prefixes=plan.previous_edge_variables,
+                )
+
+            def join_nodes(matched: pa.Table, next_nodes: pa.Table) -> pa.Table:
+                joined = self._tabular.inner_join(
+                    matched,
+                    next_nodes,
+                    left_keys=next_edge_key,
+                    right_keys=_binding_column_name(plan.end_variable, "__join_id"),
+                )
+                return _apply_node_pattern_filter(joined, step.node)
+
+            window = terminal_projection.window if terminal_projection is not None else None
+            batches = None
+            if window is not None:
+                from grapharrow.use_cases.cypher_traversal_projection import (
+                    bounded_expansion_batches,
+                )
+
+                batches = bounded_expansion_batches(
+                    input_table, edge_table, prefix_key, current_edge_key
+                )
             candidate_ids = None
-            # A batch with many matches can use the existing join without extra scans.
-            if matched.num_rows * 4 < state.node_table.num_rows:
-                candidate_ids = pc.unique(matched[next_edge_key])
+            matched = None
+            if batches is None:
+                matched = join_edges(input_table, edge_table)
+                # A broad frontier does not need another pass over the matches.
+                if matched.num_rows * 4 < state.node_table.num_rows:
+                    candidate_ids = pc.unique(matched[next_edge_key])
             next_nodes = _node_binding_table(
                 state.node_table,
                 plan.end_variable,
@@ -1582,13 +1607,28 @@ class CypherQueryUseCase:
                 node_property_loader=node_property_loader,
                 candidate_ids=candidate_ids,
             )
-            matched = self._tabular.inner_join(
-                matched,
-                next_nodes,
-                left_keys=next_edge_key,
-                right_keys=_binding_column_name(plan.end_variable, "__join_id"),
-            )
-            matched = _apply_node_pattern_filter(matched, step.node)
+            if terminal_projection is not None and terminal_projection.reuse_binding:
+                next_nodes = terminal_projection.detach(next_nodes)
+            if (
+                batches is not None
+                and terminal_projection is not None
+                and terminal_projection.can_batch(input_table, next_nodes)
+            ):
+                assert window is not None
+                order, bound = window
+                best = None
+                for prefixes, edges in batches:
+                    # Bind each destination before its relationships fan out into paths.
+                    joined = join_edges(prefixes, join_nodes(edges, next_nodes))
+                    candidates = joined if best is None else pa.concat_tables((best, joined))
+                    best = self._apply_order_by(candidates, order, limit=bound).select(
+                        joined.column_names
+                    )
+                assert best is not None
+                return best
+            if matched is None:
+                matched = join_edges(input_table, edge_table)
+            matched = join_nodes(matched, next_nodes)
             return _apply_where_predicate_table(
                 matched,
                 cast(WherePredicate | None, plan.end_pushdown_predicate),
@@ -1607,6 +1647,7 @@ class CypherQueryUseCase:
                     adjacency_loader=adjacency_loader,
                     edge_property_loader=edge_property_loader,
                     node_property_loader=node_property_loader,
+                    terminal_projection=terminal_projection,
                 ),
                 cast(WherePredicate, plan.predicate),
                 nodes=state.node_table,
@@ -1713,6 +1754,7 @@ class CypherQueryUseCase:
                 adjacency_loader=adjacency_loader,
                 edge_property_loader=edge_property_loader,
                 node_property_loader=node_property_loader,
+                terminal_projection=terminal_projection,
             )
             projected_columns = [
                 column_name
@@ -1729,6 +1771,7 @@ class CypherQueryUseCase:
                 adjacency_loader=adjacency_loader,
                 edge_property_loader=edge_property_loader,
                 node_property_loader=node_property_loader,
+                terminal_projection=terminal_projection,
             )
             return self._apply_order_by(input_table, cast(tuple[OrderByItem, ...], plan.order_by))
         if isinstance(plan, SlicePlan):
@@ -1743,6 +1786,7 @@ class CypherQueryUseCase:
                     adjacency_loader=adjacency_loader,
                     edge_property_loader=edge_property_loader,
                     node_property_loader=node_property_loader,
+                    terminal_projection=terminal_projection,
                 )
                 return self._apply_order_by(
                     input_table,
@@ -1756,6 +1800,7 @@ class CypherQueryUseCase:
                 adjacency_loader=adjacency_loader,
                 edge_property_loader=edge_property_loader,
                 node_property_loader=node_property_loader,
+                terminal_projection=terminal_projection,
             )
             if plan.skip is not None:
                 input_table = input_table.slice(plan.skip)

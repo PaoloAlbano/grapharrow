@@ -273,7 +273,6 @@ def test_ordered_two_hop_window_loads_only_the_selected_terminal_bindings(
     path = "MATCH (a:Start)-[:LINK]->(b:Node)-[:LINK|ALSO]->(c:Finish) "
     items = "RETURN c.score AS score, c.payload AS payload, c.unstored AS missing "
     query = path + items + "ORDER BY id(a), id(b), id(c) SKIP 2 LIMIT 3"
-    other = path + items + "ORDER BY c.score LIMIT 2"
     load = core._node_binding_table
     fetched = []
 
@@ -287,9 +286,7 @@ def test_ordered_two_hop_window_loads_only_the_selected_terminal_bindings(
         patch.setattr(core, "_node_binding_table", observe)
         actual = run(query).rows
         assert fetched == [[9, 42]]
-        fallback = run(other).rows
-        assert len(fetched) == 2 and fetched[-1] != [9, 42]
-    monkeypatch.setattr(projection, "split_terminal_projection", lambda query: (query, set()))
+    monkeypatch.setattr(projection, "split_terminal_projection", lambda query: (query, None))
     assert (
         run(query).rows
         == actual
@@ -299,4 +296,77 @@ def test_ordered_two_hop_window_loads_only_the_selected_terminal_bindings(
             {"score": 5, "payload": [3], "missing": None},
         )
     )
-    assert run(other).rows == fallback
+
+
+def test_ordered_two_hop_window_keeps_sort_properties_and_defers_payload(
+    traversal_app: GraphArrowApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = traversal_app.use_cases.cypher
+    run = executor.execute
+    run("MATCH (c:Finish {score:5}) SET c.score = -3")
+    path = "MATCH (a:Start)-[:LINK]->(b:Node)-[:LINK|ALSO]->(c:Finish) "
+    query = (
+        path + "RETURN c.score AS score, c.payload AS payload, c.unstored AS missing "
+        "ORDER BY score DESC, id(c) SKIP 3 LIMIT 5"
+    )
+    join = executor._tabular.inner_join
+    bindings = []
+
+    def observe(left, right, **kwargs):
+        if "c.__id" in right.column_names:
+            bindings.append(set(right.column_names))
+        return join(left, right, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(executor._tabular, "inner_join", observe)
+        actual = run(query).rows
+    assert len(bindings) == 1
+    assert "c.score" in bindings[0] and "c.payload" not in bindings[0]
+    assert actual == (
+        {"score": -3, "payload": [1, 2], "missing": None},
+        {"score": -3, "payload": [3], "missing": None},
+        {"score": -3, "payload": [3], "missing": None},
+        {"score": None, "payload": None, "missing": None},
+        {"score": None, "payload": None, "missing": None},
+    )
+    monkeypatch.setattr(projection, "split_terminal_projection", lambda query: (query, None))
+    assert run(query).rows == actual
+
+
+def test_ordered_two_hop_expansion_bounds_join_batches(
+    traversal_app: GraphArrowApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = traversal_app.use_cases.cypher
+    run = executor.execute
+    windows = (
+        "MATCH (a:Start)-[:LINK]->(b:Node)-[:LINK|ALSO]->(c:Finish) "
+        "RETURN c.payload AS payload ORDER BY c.score DESC, id(a), id(b), id(c) SKIP 1 LIMIT 6",
+        "MATCH (a:Node)<-[:LINK]-(b:Node)-[:LINK]->(c:Finish) "
+        "RETURN c.payload AS payload ORDER BY id(a), id(b), id(c) SKIP 2 LIMIT 6",
+        "MATCH (a:Start)-[:LINK]->(b:Node)-[:LINK|ALSO]->(c:Finish) "
+        "RETURN c.payload AS payload ORDER BY c.unstored, id(a), id(b), id(c) LIMIT 5",
+    )
+    expected = [run(query).rows for query in windows]
+    join = executor._tabular.inner_join
+    joined_rows = []
+
+    def observe(left, right, **kwargs):
+        result = join(left, right, **kwargs)
+        if kwargs["left_keys"] == "b.__id":
+            joined_rows.append(result.num_rows)
+        return result
+
+    monkeypatch.setattr(projection, "_WINDOW_JOIN_BATCH_ROWS", 3)
+    monkeypatch.setattr(projection, "_WINDOW_JOIN_MIN_ROWS", 6)
+    monkeypatch.setattr(executor._tabular, "inner_join", observe)
+    for query, rows in zip(windows, expected, strict=True):
+        joined_rows.clear()
+        assert run(query).rows == rows
+        assert len(joined_rows) > 1 and max(joined_rows) <= 3
+
+    run("MATCH (c:Finish {score:5}) SET c.score = '5'")
+    joined_rows.clear()
+    mixed = run(windows[0]).rows
+    assert joined_rows == [8]
+    monkeypatch.setattr(projection, "split_terminal_projection", lambda query: (query, None))
+    assert run(windows[0]).rows == mixed
