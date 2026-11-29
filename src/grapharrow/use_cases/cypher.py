@@ -1383,19 +1383,32 @@ class CypherQueryUseCase:
         edge_property_loader = self._edge_property_loader_for_state(state)
         node_property_loader = self._node_property_loader_for_state(state)
         if isinstance(plan.root, AggregateCountPlan):
-            table = self._execute_logical_plan_node(
-                plan.root.input,
-                state=state,
-                adjacency_loader=adjacency_loader,
-                edge_property_loader=edge_property_loader,
-                node_property_loader=node_property_loader,
-            )
+            result = None
+            if isinstance(plan.root.input, ExpandPlan):
+                from grapharrow.use_cases.cypher_traversal_aggregate import (
+                    try_aggregate_two_hop_path,
+                )
+
+                result = try_aggregate_two_hop_path(
+                    plan.root,
+                    state,
+                    adjacency_loader=adjacency_loader,
+                    node_property_loader=node_property_loader,
+                )
+            if result is None:
+                table = self._execute_logical_plan_node(
+                    plan.root.input,
+                    state=state,
+                    adjacency_loader=adjacency_loader,
+                    edge_property_loader=edge_property_loader,
+                    node_property_loader=node_property_loader,
+                )
+                result = _build_aggregate_query_result_from_table(
+                    cast(tuple[ReturnItem, ...], plan.root.return_items), table
+                )
             return MatchLogicalPlanResult(
                 table=None,
-                query_result=_build_aggregate_query_result_from_table(
-                    cast(tuple[ReturnItem, ...], plan.root.return_items),
-                    table,
-                ),
+                query_result=result,
                 planned_order_window=False,
                 planned_distinct=False,
             )
@@ -1458,18 +1471,7 @@ class CypherQueryUseCase:
                 edge_property_loader=edge_property_loader,
                 node_property_loader=node_property_loader,
             )
-            step = RelationshipStep(
-                variable=plan.edge_variable,
-                rel_type=plan.rel_type,
-                properties=plan.edge_properties,
-                node=NodePattern(
-                    variable=plan.end_variable,
-                    labels=plan.end_labels,
-                    properties=plan.end_properties,
-                ),
-                direction=plan.direction,
-                rel_type_alternatives=plan.rel_type_alternatives,
-            )
+            step = _expand_plan_step(plan)
             edge_table = _edge_match_table(
                 state.edge_table,
                 plan.edge_variable,
@@ -8666,6 +8668,17 @@ def _push_window_before_optional_match(
         return root
     root = SortPlan(input=root, order_by=cast(tuple[object, ...], order_by))
     return SlicePlan(input=root, skip=None, limit=(skip or 0) + limit)
+
+
+def _expand_plan_step(plan: ExpandPlan) -> RelationshipStep:
+    return RelationshipStep(
+        variable=plan.edge_variable,
+        rel_type=plan.rel_type,
+        properties=plan.edge_properties,
+        node=NodePattern(plan.end_variable, plan.end_labels, plan.end_properties),
+        direction=plan.direction,
+        rel_type_alternatives=plan.rel_type_alternatives,
+    )
 
 
 def _build_match_scan_plan(
