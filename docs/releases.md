@@ -101,6 +101,16 @@ tag to use the form `vX.Y.Z`. It applies that version to `pyproject.toml` and
 `uv.lock` in the build checkout. The wheel, source archive and container
 use that version. The release requires no version-bump commit.
 
+## Release notes
+
+The **Commits** section lists each commit in the release range, including
+direct pushes to `main`. A stable release compares against the closest
+published stable tag on its history with a lower version. A Nightly build
+compares against the closest published stable or Nightly tag on its history.
+Without an eligible prior tag, the list covers the full history of the release
+commit. The GitHub-generated pull request summary uses the same base when one
+exists.
+
 ## Nightly builds
 
 The Nightly is scheduled once a week, on Mondays at 23:55 in `Europe/Rome`.

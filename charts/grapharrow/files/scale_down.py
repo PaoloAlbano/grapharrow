@@ -62,15 +62,20 @@ class ScaleDown:
     def get_weight(self, pod: str, server: str) -> int:
         return int(self.runtime(pod, f"get weight {server}").split()[0])
 
-    def set_weight(self, pod: str, server: str, weight: int) -> None:
-        error = self.runtime(pod, f"set server {server} weight {weight}")
+    def set_server(self, pod: str, server: str, setting: str, value: int | str) -> None:
+        error = self.runtime(pod, f"set server {server} {setting} {value}")
         if error:
             raise RuntimeError(f"{pod}: {error}")
 
-    def restore_weight(self, pod: str, server: str, weight: int) -> None:
+    def restore_weight(self, pod: str, server: str, weight: int, target: str, uid: str) -> None:
         # A removed gateway has already discarded the runtime change.
-        if self.resource("pod", pod):
-            self.set_weight(pod, server, weight)
+        if not self.resource("pod", pod):
+            return
+        if self.resource("pod", target).get("metadata", {}).get("uid") != uid:
+            # Health checks can still report the deleted pod as UP for several
+            # intervals. Reset health before restoring its slot for future pods.
+            self.set_server(pod, server, "health", "down")
+        self.set_server(pod, server, "weight", weight)
 
     def run(self, grace_seconds: int) -> None:
         lease = f"{self.release}-drain"
@@ -102,8 +107,10 @@ class ScaleDown:
         for pod in gateways:
             for pool in ("http_pool", "bolt"):
                 server = f"{pool}/app_{ordinal}"
-                undo.callback(self.restore_weight, pod, server, self.get_weight(pod, server))
-                self.set_weight(pod, server, 0)
+                undo.callback(
+                    self.restore_weight, pod, server, self.get_weight(pod, server), target, uid
+                )
+                self.set_server(pod, server, "weight", 0)
         print(f"Draining {target} for {grace_seconds}s", flush=True)
         deadline = time.monotonic() + grace_seconds
         while True:

@@ -360,6 +360,86 @@ def test_publication_promotes_tested_images_and_finalizes_last(publication: Any)
     assert calls[-1] == ("docker", "logout", "ghcr.io")
 
 
+def test_commit_notes_use_the_previous_published_ancestor(
+    version_repo: tuple[Any, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    version, root = version_repo
+    publisher = load("release_notes_test", "publish_release.py")
+    monkeypatch.chdir(root)
+
+    def git(*args: str) -> str:
+        return version.run(root, "git", *args)
+
+    git("tag", "-a", "v0.1.0", "-m", "First release")
+    git("commit", "--allow-empty", "-qm", "perf(cypher): prune [labels] & <fields>")
+    nightly = f"nightly-{git('rev-parse', 'HEAD')}"
+    git("tag", nightly)
+    git("commit", "--allow-empty", "-qm", "build(deps): upgrade a dependency (#5)")
+    revision = git("rev-parse", "HEAD")
+    git("tag", "v0.2.0")
+    git("tag", "v0.3.0")
+    git("tag", "v1.0.0")
+    git("checkout", "-q", "-b", "side", "v0.1.0")
+    git("commit", "--allow-empty", "-qm", "Unrelated change")
+    git("tag", "v0.4.0")
+    releases = [
+        {"tag_name": "v0.1.0"},
+        {"tag_name": nightly, "prerelease": True},
+        {"tag_name": "v0.3.0", "draft": True},
+        {"tag_name": "v0.4.0"},
+        {"tag_name": "v1.0.0"},
+    ]
+
+    stable_base = publisher.previous_release_tag(releases, "v0.5.0", revision)
+    assert stable_base == "v0.1.0"
+    notes = publisher.commit_notes("Owner/GraphArrow", revision, stable_base)
+    assert notes.startswith("## Commits\n\n")
+    assert f"https://github.com/Owner/GraphArrow/commit/{revision}" in notes
+    assert r"perf(cypher): prune \[labels\] &amp; &lt;fields&gt;" in notes
+    assert "build(deps): upgrade a dependency (#5)" in notes
+    assert notes.count("\n- ") == 2
+
+    earlier_releases = [release for release in releases if release["tag_name"] != "v1.0.0"]
+    nightly_base = publisher.previous_release_tag(earlier_releases, f"nightly-{revision}", revision)
+    assert nightly_base == nightly
+    assert publisher.commit_notes("Owner/GraphArrow", revision, nightly_base).count("\n- ") == 1
+    assert publisher.previous_release_tag([], "v0.1.0", revision) is None
+    first_tag_commit = git("rev-parse", "v0.1.0^{commit}")
+    assert "Release metadata" in publisher.commit_notes("Owner/GraphArrow", first_tag_commit, None)
+    assert "No new commits." in publisher.commit_notes(
+        "Owner/GraphArrow", first_tag_commit, "v0.1.0"
+    )
+
+
+def test_publication_adds_commit_notes_with_the_same_github_base(
+    publication: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publisher, _ = publication
+    original = publisher.run
+    created = []
+    revision = "a" * 40
+
+    def run(*args: str, **kwargs: Any) -> str:
+        if "--paginate" in args:
+            return '[[{"tag_name":"v0.0.9"}]]'
+        if args[:2] in {("git", "tag"), ("git", "describe")}:
+            return "v0.0.9"
+        if args[:2] == ("git", "log"):
+            assert f"refs/tags/v0.0.9..{revision}" in args
+            return f"{revision}\tperf(cypher): improve joins"
+        if args[:3] == ("gh", "release", "create"):
+            created.append((args, kwargs["input"]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(publisher, "run", run)
+    publisher.main()
+    [(args, notes)] = created
+    assert "--generate-notes" in args
+    assert args[args.index("--notes-file") + 1] == "-"
+    assert args[args.index("--notes-start-tag") + 1] == "v0.0.9"
+    assert "perf(cypher): improve joins" in notes
+
+
 def test_changed_tag_cannot_publish(publication: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     publisher, calls = publication
     monkeypatch.setenv("GITHUB_SHA", "b" * 40)

@@ -275,8 +275,9 @@ must open a new ANA session and recreate their handles. Bolt clients must
 reconnect. An open Bolt transaction that never sent `COMMIT` loses its
 pending changes. A REST client that missed a write response can
 [retry with the original idempotency key](transactions.md#retrying-rest-cypher-writes)
-through a surviving replica. The command restores the gateway weights after
-removal so the ordinal can take traffic again when it returns.
+through a surviving replica. After removal, the command marks the slot down
+before restoring its weights. Health checks bring it back into rotation when
+a healthy pod returns at that ordinal.
 
 Run the drain during a quiet period, above the HPA minimum when autoscaling
 is enabled. If the gateway pods change during the drain, the command

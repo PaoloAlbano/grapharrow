@@ -221,6 +221,13 @@ class Deployment:
             json={"query": query},
             timeout=25,
         )
+        if response.status_code == 503:
+            print(
+                f"REST query returned 503 ({response.headers.get('content-type')}): "
+                f"{response.text[:500]!r}",
+                file=sys.stderr,
+                flush=True,
+            )
         response.raise_for_status()
         return response.json()["data"]["rows"]
 

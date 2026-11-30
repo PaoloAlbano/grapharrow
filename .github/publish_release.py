@@ -8,12 +8,14 @@ import re
 import subprocess
 import sys
 import time
+from html import escape
 from pathlib import Path
 from typing import Any
 
 from release_metadata import (
     DEVELOPMENT_VERSION,
     NIGHTLY_TAG,
+    STABLE_TAG,
     artifact_files,
     publication_metadata,
     release_covers_commit,
@@ -102,6 +104,53 @@ def container_package_exists(repository: str) -> bool:
     raise RuntimeError(f"Could not check GitHub package availability: {result.stderr.strip()}")
 
 
+def previous_release_tag(releases: list[dict[str, Any]], tag: str, revision: str) -> str | None:
+    """Find the nearest eligible published tag on the release's Git history."""
+    current = STABLE_TAG.fullmatch(tag)
+    version = tuple(map(int, current[1].split("."))) if current else None
+    eligible = set()
+    for release in releases:
+        name = release["tag_name"]
+        if name == tag or release.get("draft"):
+            continue
+        stable = STABLE_TAG.fullmatch(name)
+        if stable and not release.get("prerelease"):
+            if version is None or tuple(map(int, stable[1].split("."))) < version:
+                eligible.add(name)
+        elif version is None and NIGHTLY_TAG.fullmatch(name) and release.get("prerelease"):
+            eligible.add(name)
+    if not eligible:
+        return None
+    merged = run("git", "tag", "--merged", revision, capture=True).splitlines()
+    ancestors = sorted(eligible.intersection(merged))
+    if not ancestors:
+        return None
+    return run(
+        "git",
+        "describe",
+        "--tags",
+        "--abbrev=0",
+        f"--candidates={len(ancestors)}",
+        *(f"--match={name}" for name in ancestors),
+        revision,
+        capture=True,
+    )
+
+
+def commit_notes(repository: str, revision: str, previous_tag: str | None) -> str:
+    """Render every commit in the release range, including direct pushes."""
+    history = f"refs/tags/{previous_tag}..{revision}" if previous_tag else revision
+    log = run("git", "log", "--format=%H%x09%s", history, "--", capture=True)
+    if not log:
+        return "## Commits\n\nNo new commits.\n"
+    lines = ["## Commits", ""]
+    for entry in log.split("\n"):
+        sha, _, subject = entry.partition("\t")
+        title = re.sub(r"([\\`*_~\[\]])", r"\\\1", escape(subject or "(no subject)", quote=False))
+        lines.append(f"- [`{sha[:7]}`](https://github.com/{repository}/commit/{sha}) {title}")
+    return "\n".join(lines) + "\n"
+
+
 def main() -> None:
     tag = os.environ["RELEASE_TAG"]
     repository = os.environ["GITHUB_REPOSITORY"]
@@ -151,6 +200,8 @@ def main() -> None:
     if any(r["tag_name"] == tag for r in releases):
         raise ValueError(f"Release {tag} already exists; inspect any previous partial run")
     assets = release_assets()
+    previous_tag = previous_release_tag(releases, tag, revision)
+    notes = commit_notes(repository, revision, previous_tag)
     package_exists = container_package_exists(repository)
     latest = metadata["prerelease"] == "false"
     if latest:
@@ -217,15 +268,19 @@ def main() -> None:
             "--verify-tag",
             "--draft",
             "--generate-notes",
+            "--notes-file",
+            "-",
             "--title",
             f"GraphArrow {version} (Nightly)" if nightly else tag,
             *[str(p) for p in files],
             "dist/SHA256SUMS",
             *map(str, assets),
         ]
+        if previous_tag is not None:
+            args.extend(("--notes-start-tag", previous_tag))
         if metadata["prerelease"] == "true":
             args.extend(("--prerelease", "--latest=false"))
-        run(*args)
+        run(*args, input=notes)
         for arch, arch_tag in zip(ARCHITECTURES, arch_tags, strict=True):
             run("docker", "tag", f"grapharrow:check-{arch}", arch_tag)
             push_image(arch_tag)
