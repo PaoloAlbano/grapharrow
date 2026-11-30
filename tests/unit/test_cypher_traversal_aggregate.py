@@ -67,23 +67,6 @@ def test_two_hop_aggregates_reduce_path_rows_without_changing_multiplicity(
     assert actual[-1].rows == ({"paths": 0, "nodes": 0, "values": 0, "score": None, "missing": 0},)
 
 
-def test_two_hop_aggregation_preserves_float_and_distinct_fallbacks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app = build_application(tmp_path / "db")
-    graph = app.use_cases.graph
-    graph.publish_records(previous_state=graph.load_state(), new_nodes=NODES, new_edges=EDGES)
-    run = app.use_cases.cypher.execute
-    path = "MATCH (:Start)-[:LINK]->(:Node)-[:LINK|ALSO]->(c:Finish) "
-    queries = (
-        path + "RETURN sum(c.ratio) AS total",
-        path + "RETURN count(DISTINCT c.score) AS values",
-    )
-    expected = [run(query) for query in queries]
-    monkeypatch.setattr(traversal, "try_aggregate_two_hop_path", lambda *args, **kwargs: None)
-    assert [run(query) for query in queries] == expected
-
-
 @pytest.mark.parametrize("backend", ["native", "delta"])
 def test_grouped_two_hop_aggregates_preserve_nulls_and_apply_the_result_window(
     tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch
@@ -168,11 +151,14 @@ def test_two_hop_aggregation_reads_pending_transaction_changes(
         query = path + "RETURN count(*) AS paths, sum(c.score) AS total"
         grouped = path + "RETURN c.bucket AS bucket, count(*) AS paths, sum(c.score) AS total"
         with_count = path + "WITH c.bucket AS bucket, count(c.score) AS paths RETURN bucket, paths"
+        distinct = path + "WHERE c.bucket = 'new' RETURN count(DISTINCT c.score) AS values"
         assert session.query(query).rows == ({"paths": 1, "total": 4},)
         assert session.query(grouped).rows == ({"bucket": "old", "paths": 1, "total": 4},)
+        assert session.query(distinct).rows == ({"values": 0},)
         session.query("MATCH (c:End) SET c.score = -2, c.bucket = 'new'")
         assert session.query(query).rows == ({"paths": 1, "total": -2},)
         assert session.query(grouped).rows == ({"bucket": "new", "paths": 1, "total": -2},)
+        assert session.query(distinct).rows == ({"values": 1},)
         with monkeypatch.context() as patch:
 
             def reject_path_rows(*args: object, **kwargs: object) -> None:
@@ -200,6 +186,85 @@ def traversal_app(tmp_path: Path, request: pytest.FixtureRequest) -> GraphArrowA
     )
     graph.publish_records(previous_state=graph.load_state(), new_nodes=nodes, new_edges=EDGES)
     return app
+
+
+def test_two_hop_distinct_counts_reduce_reached_nodes_without_joining_paths(
+    traversal_app: GraphArrowApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = traversal_app.use_cases.cypher
+    pattern = "MATCH (a:Start)-[:LINK]->(b:Node)-[:LINK|ALSO]->(c:Finish) "
+    projection = (
+        "RETURN count(DISTINCT c.bucket) AS buckets, count(DISTINCT c.score) AS scores, "
+        "count(DISTINCT c.ratio) AS ratios, count(DISTINCT c.active) AS active, "
+        "count(DISTINCT c.missing) AS missing, count(DISTINCT c) AS terminals, "
+        "count(*) AS paths, sum(c.score) AS total"
+    )
+    queries = (
+        pattern + projection,
+        pattern + "WHERE c.active = true " + projection,
+        "MATCH (a:Finish)-[:ALSO]->(b:Start)<-[:ALSO]-(c:Finish) "
+        "RETURN count(DISTINCT c.score) AS scores",
+        pattern.replace(":Start", ":Absent") + "RETURN count(DISTINCT c.score) AS scores",
+    )
+    with monkeypatch.context() as patch:
+
+        def reject_path_bindings(*args: object, **kwargs: object) -> None:
+            pytest.fail("Scalar distinct counts should use reachable terminal nodes.")
+
+        patch.setattr(executor._tabular, "inner_join", reject_path_bindings)
+        actual = [executor.execute(query).rows for query in queries]
+    assert actual == [
+        (
+            {
+                "buckets": 1,
+                "scores": 2,
+                "ratios": 2,
+                "active": 1,
+                "missing": 0,
+                "terminals": 3,
+                "paths": 8,
+                "total": -2,
+            },
+        ),
+        (
+            {
+                "buckets": 1,
+                "scores": 1,
+                "ratios": 1,
+                "active": 1,
+                "missing": 0,
+                "terminals": 1,
+                "paths": 2,
+                "total": 10,
+            },
+        ),
+        ({"scores": 0},),
+        ({"scores": 0},),
+    ]
+    monkeypatch.setattr(traversal, "try_aggregate_two_hop_path", lambda *args, **kwargs: None)
+    assert [executor.execute(query).rows for query in queries] == actual
+
+
+def test_two_hop_aggregation_preserves_unsupported_distinct_and_sum_fallbacks(
+    traversal_app: GraphArrowApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = traversal_app.use_cases.cypher.execute
+    run("MATCH (c:Finish {score:-3}) SET c.mixed = 1")
+    run("MATCH (c:Finish {score:5}) SET c.mixed = '1'")
+    pattern = "MATCH (:Start)-[:LINK]->(b:Node)-[:LINK|ALSO]->(c:Finish) "
+    with monkeypatch.context() as patch:
+
+        def reject_weighted_expansion(*args: object, **kwargs: object) -> None:
+            pytest.fail("An unsupported value or aggregate should use regular path bindings.")
+
+        patch.setattr(traversal, "_oriented_edges", reject_weighted_expansion)
+        assert run(pattern + "RETURN sum(c.ratio) AS total").rows == ({"total": 7.0},)
+        assert run(pattern + "RETURN count(DISTINCT c.payload) AS values").rows == ({"values": 2},)
+        assert run(pattern + "RETURN count(DISTINCT c.mixed) AS values").rows == ({"values": 2},)
+        assert run(pattern + "RETURN count(DISTINCT b.score) AS values").rows == ({"values": 1},)
+        assert run(
+            pattern + "RETURN c.bucket AS bucket, count(DISTINCT c.score) AS values ORDER BY bucket"
+        ).rows == ({"bucket": "blue", "values": 2}, {"bucket": None, "values": 0})
 
 
 def test_two_hop_aggregates_apply_node_filters_before_counting_paths(

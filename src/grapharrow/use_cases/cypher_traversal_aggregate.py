@@ -51,7 +51,16 @@ def try_aggregate_two_hop_path(
     _, columns, weights, end_index = weighted
     items = cast(tuple[core.ReturnItem, ...], plan.return_items)
     result: dict[str, Any] = {}
+    reached_nodes = None
     for item, column in zip(items, columns, strict=True):
+        if item.aggregate_distinct:
+            assert column is not None
+            if reached_nodes is None:
+                # Only positive path weights reach this point. Take each node
+                # once, then deduplicate property values shared by different nodes.
+                reached_nodes = pc.unique(end_index)
+            result[item.expression] = core._count_distinct_non_null(pc.take(column, reached_nodes))
+            continue
         contributions = _aggregate_contributions(item, column, weights, end_index)
         value = pc.sum(contributions).as_py()
         result[item.expression] = (value or 0) if item.aggregate == "count" else value
@@ -130,8 +139,7 @@ def _weighted_terminal_rows(
         return None
     items = cast(tuple[core.ReturnItem, ...], plan.return_items)
     if any(
-        item.aggregate_distinct
-        or item.aggregate_transform is not None
+        item.aggregate_transform is not None
         or item.scalar_expression is not None
         or item.metadata_only
         or (
@@ -140,6 +148,15 @@ def _weighted_terminal_rows(
         )
         or item.aggregate not in {"count", "sum"}
         or (not item.count_all and item.variable != second.end_variable)
+        or (
+            item.aggregate_distinct
+            and (
+                plan.grouping_items
+                or item.aggregate != "count"
+                or item.count_all
+                or (item.field is not None and not _direct_node_property(item.field))
+            )
+        )
         for item in items
     ):
         return None
@@ -161,10 +178,11 @@ def _weighted_terminal_rows(
         and (
             column is None
             or (item.aggregate == "sum" and not pa.types.is_signed_integer(column.type))
+            or (item.aggregate_distinct and not _supports_distinct_values(column))
         )
         for item, column in zip(items, columns, strict=True)
     ):
-        # Floating-point reassociation and encoded values need the regular aggregate path.
+        # Floating-point sums and encoded DISTINCT values use the regular plan.
         return None
     projection = None
     if plan.grouping_items:
@@ -226,6 +244,19 @@ def _weighted_terminal_rows(
     end_index = pc.filter(end_index, live)
 
     return projection, columns, weights, end_index
+
+
+def _supports_distinct_values(column: pa.Array | pa.ChunkedArray) -> bool:
+    """Keep scalar DISTINCT on the same Arrow value representation as a join."""
+    kind = column.type
+    return (
+        pa.types.is_null(kind)
+        or pa.types.is_boolean(kind)
+        or pa.types.is_integer(kind)
+        or pa.types.is_floating(kind)
+        or pa.types.is_large_string(kind)
+        or (pa.types.is_string(kind) and not core._has_encoded_values(column))
+    )
 
 
 def _direct_node_property(field: str) -> bool:
