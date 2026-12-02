@@ -9,7 +9,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from threading import Lock, RLock, local
 from time import monotonic_ns, sleep
@@ -318,7 +318,8 @@ class DeltaStorageBackend:
         self._graph = DeltaGraphStore(
             self._read_partition,
             edge_ranges=self._read_edge_ranges,
-            node_files=self._read_node_files,
+            node_partitions=self._read_node_partitions,
+            read_node_range=partial(self._read_partition, exact=True),
             snapshot_tables=snapshot_tables,
             filter_pushdown_enabled=settings.parquet_filter_pushdown_enabled,
         )
@@ -378,10 +379,16 @@ class DeltaStorageBackend:
             ) from exc
 
     def _read_partition(
-        self, snapshot_id: SnapshotId, kind: str, columns: list[str], expression: object
+        self,
+        snapshot_id: SnapshotId,
+        kind: str,
+        columns: list[str],
+        expression: object,
+        *,
+        exact: bool = False,
     ) -> pa.Table:
         with self.pin_snapshot(snapshot_id):
-            return _partition(self._read_table(snapshot_id), kind, columns, expression)
+            return _partition(self._read_table(snapshot_id), kind, columns, expression, exact=exact)
 
     def pin_snapshot(self, snapshot_id: SnapshotId) -> AbstractContextManager[None]:
         return self._pin_read_snapshot(snapshot_id)
@@ -418,14 +425,13 @@ class DeltaStorageBackend:
     def _read_edge_ranges(self, snapshot_id: SnapshotId) -> tuple[DeltaEdgeRange, ...]:
         return self._describe_read_version(self._read_table(snapshot_id)).edge_ranges
 
-    def _read_node_files(self, snapshot_id: SnapshotId) -> tuple[DatasetFile, ...]:
+    def _read_node_partitions(self, snapshot_id: SnapshotId) -> dict[str, tuple[DatasetFile, ...]]:
         version = self._describe_read_version(self._read_table(snapshot_id))
-        return tuple(
-            file
+        return {
+            kind: files
             for kind, files in version.graph_files.items()
             if kind == "nodes" or kind.startswith("nodes-")
-            for file in files
-        )
+        }
 
     def _read_table(self, snapshot_id: SnapshotId) -> _ReadSource:
         with self._read_pins_lock:

@@ -21,6 +21,7 @@ _TableKey: TypeAlias = tuple[
         "edges",
         "edge_topology",
         "node_properties",
+        "node_range_properties",
         "ana_entity_search",
         "edge_properties",
         "edge_endpoints",

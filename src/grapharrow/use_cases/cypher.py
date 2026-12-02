@@ -8,7 +8,7 @@ import math
 import os
 import re
 from collections.abc import Callable, Generator, Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
@@ -34,6 +34,7 @@ from grapharrow.interfaces.opencypher.generated.vendor.opencypher.GraphArrowCyph
     GraphArrowCypherParser as CypherParser,
 )
 from grapharrow.repositories import EdgeRecord, NodeRecord
+from grapharrow.storage.contracts import NodePropertyScan
 from grapharrow.use_cases.cypher_path import PathValue
 from grapharrow.use_cases.cypher_plan import (
     AggregateCountPlan,
@@ -83,13 +84,15 @@ _LABEL_ENCODING_ARROW_MIN_ROWS = 256
 NodeBindingSource: TypeAlias = tuple[NodeRecord, ...] | pa.Table
 EdgeBindingSource: TypeAlias = tuple[EdgeRecord, ...] | pa.Table
 PropertyTableLoader: TypeAlias = Callable[[str, set[str] | None], pa.Table]
+PropertyTableScan: TypeAlias = Callable[[str, set[str] | None, tuple[ScanPredicate, ...]], pa.Table]
 
 
 @dataclass(frozen=True, slots=True)
 class _PropertyProjectionLoader:
     load: PropertyTableLoader
     lookup: Callable[[str, dict[str, object]], pa.Table | None] | None = None
-    scan: Callable[[str, set[str] | None, tuple[ScanPredicate, ...]], pa.Table] | None = None
+    scan: PropertyTableScan | None = None
+    schema: Callable[[str], pa.Schema] | None = None
 
     def __call__(self, label: str, fields: set[str] | None = None) -> pa.Table:
         return self.load(label, fields)
@@ -748,6 +751,14 @@ class CypherQueryUseCase:
         if needs_pipeline(parse_tree, normalized, parameters):
             read_query = ReadCompiler(parameters, self._procedures).compile(parse_tree)
             with _query_phase("runtime"):
+                if _cypher_planner_enabled():
+                    from grapharrow.use_cases.cypher_read_plan import try_tabular_read
+
+                    planned = try_tabular_read(
+                        self, parse_tree, parameters, read_query, arrow=arrow
+                    )
+                    if planned is not None:
+                        return planned
                 return ReadRuntime(self).execute(read_query)
 
         LegacyValidator(parameters).validate(parse_tree)
@@ -1081,6 +1092,18 @@ class CypherQueryUseCase:
         if isinstance(graph, GraphTransactionUseCase):
             return None
         cache: dict[tuple[str, tuple[str, ...] | None, str], pa.Table] = {}
+        prepared: dict[str, NodePropertyScan] = {}
+        schemas: dict[str, pa.Schema] = {}
+
+        def schema(label: str) -> pa.Schema:
+            if label not in schemas:
+                result, scan = graph.prepare_node_property_scan(
+                    snapshot=state.snapshot, label=label
+                )
+                schemas[label] = result
+                if scan is not None:
+                    prepared[label] = scan
+            return schemas[label]
 
         def load(
             label: str,
@@ -1094,11 +1117,15 @@ class CypherQueryUseCase:
             table = cache.get(cache_key)
             if table is None:
                 table = _load_property_table_with_column_fallback(
-                    lambda selected_columns: graph.load_node_property_table(
-                        snapshot=state.snapshot,
-                        label=label,
-                        columns=selected_columns,
-                        predicates=predicates,
+                    lambda selected_columns: (
+                        prepared[label](selected_columns, predicates)
+                        if label in prepared
+                        else graph.load_node_property_table(
+                            snapshot=state.snapshot,
+                            label=label,
+                            columns=selected_columns,
+                            predicates=predicates,
+                        )
                     ),
                     columns=columns,
                     escaped_columns=escaped_columns,
@@ -1127,7 +1154,12 @@ class CypherQueryUseCase:
             )
             return _normalize_property_table_schema(table) if table is not None else None
 
-        return _PropertyProjectionLoader(load, lookup, load)
+        return _PropertyProjectionLoader(
+            load,
+            lookup,
+            load,
+            schema,
+        )
 
     def _edge_property_loader_for_state(
         self,
@@ -1285,10 +1317,14 @@ class CypherQueryUseCase:
         )
 
     def _execute_match(
-        self, query: CompiledMatchQuery, *, arrow: bool = False
+        self,
+        query: CompiledMatchQuery,
+        *,
+        arrow: bool = False,
+        state: GraphTabularState | None = None,
     ) -> pa.Table | QueryResult:
         """Execute this query shape and return the result needed by the caller."""
-        endpoint_range_result = self._try_execute_distinct_endpoint_range_match(query)
+        endpoint_range_result = self._try_execute_distinct_endpoint_range_match(query, state=state)
         if endpoint_range_result is not None:
             return endpoint_range_result
 
@@ -1314,9 +1350,14 @@ class CypherQueryUseCase:
             if grouped is not None:
                 return grouped
         elif logical_plan is not None:
-            with self._graph_service.borrow_tabular_state(
-                include_edges=_match_requires_edges(query.patterns, query.where_predicate),
-            ) as state:
+            lease = (
+                self._graph_service.borrow_tabular_state(
+                    include_edges=_match_requires_edges(query.patterns, query.where_predicate),
+                )
+                if state is None
+                else nullcontext(state)
+            )
+            with lease as state:
                 planned = self._execute_match_logical_plan(
                     logical_plan,
                     state=state,
@@ -1328,12 +1369,13 @@ class CypherQueryUseCase:
                 table = planned.table
                 if terminal_projection is not None:
                     path = cast(PathPattern, query.patterns[0])
+                    loader = self._node_property_loader_for_state(state)
                     table = terminal_projection.restore(
-                        table,
-                        state.node_table,
-                        path.steps[-1].node,
-                        self._node_property_loader_for_state(state),
+                        table, state.node_table, path.steps[-1].node, loader
                     )
+                    for node in (path.start, path.steps[0].node):
+                        if prefix := terminal_projection.prefixes.get(node.variable):
+                            table = prefix.restore(table, state.node_table, node, loader)
                 return self._finalize_table_query_result(
                     query.return_items,
                     table,
@@ -1348,6 +1390,7 @@ class CypherQueryUseCase:
             query.where_predicate,
             return_items=query.return_items,
             order_by=None if _contains_aggregates(query.return_items) else query.order_by,
+            state=state,
         )
         return self._finalize_table_query_result(
             query.return_items,
@@ -1381,6 +1424,8 @@ class CypherQueryUseCase:
     def _try_execute_distinct_endpoint_range_match(
         self,
         query: CompiledMatchQuery,
+        *,
+        state: GraphTabularState | None = None,
     ) -> QueryResult | None:
         """Fast path for bounded variable-length queries returning only distinct endpoints."""
         pushed_patterns, residual_predicate = _push_down_match_where_predicate(
@@ -1396,7 +1441,8 @@ class CypherQueryUseCase:
             return None
 
         pattern, return_item = shape
-        state = self._graph_service.load_tabular_state(include_edges=False)
+        if state is None:
+            state = self._graph_service.load_tabular_state(include_edges=False)
         adjacency_loader = self._adjacency_loader_for_state(state)
         node_property_loader = self._node_property_loader_for_state(state)
         result_rows = _match_distinct_endpoint_range_table(
@@ -1460,14 +1506,24 @@ class CypherQueryUseCase:
                 planned_order_window=False,
                 planned_distinct=False,
             )
-        table = self._execute_logical_plan_node(
-            plan.root,
-            state=state,
-            adjacency_loader=adjacency_loader,
-            edge_property_loader=edge_property_loader,
-            node_property_loader=node_property_loader,
-            terminal_projection=terminal_projection,
-        )
+        table = None
+        if terminal_projection is not None and (
+            terminal_projection.window is not None or terminal_projection.terminal_only_order
+        ):
+            from grapharrow.use_cases.cypher_ranked_traversal import try_ranked_traversal
+
+            table = try_ranked_traversal(
+                self, plan.root, state, terminal_projection, node_property_loader
+            )
+        if table is None:
+            table = self._execute_logical_plan_node(
+                plan.root,
+                state=state,
+                adjacency_loader=adjacency_loader,
+                edge_property_loader=edge_property_loader,
+                node_property_loader=node_property_loader,
+                terminal_projection=terminal_projection,
+            )
         return MatchLogicalPlanResult(
             table=table,
             query_result=None,
@@ -1492,11 +1548,17 @@ class CypherQueryUseCase:
                 labels=plan.labels,
                 properties=plan.properties,
             )
+            prefix = (
+                terminal_projection.prefixes.get(plan.variable) if terminal_projection else None
+            )
+            requested = plan.requested_fields
+            if prefix is not None:
+                requested = prefix.prepare(pattern, requested, node_property_loader)
             scanned = _apply_node_pattern_filter(
                 _node_binding_table(
                     state.node_table,
                     plan.variable,
-                    requested_fields=plan.requested_fields,
+                    requested_fields=requested,
                     pattern=pattern,
                     node_property_loader=node_property_loader,
                     pushdown_predicate=cast(WherePredicate | None, plan.pushdown_predicate),
@@ -1522,7 +1584,7 @@ class CypherQueryUseCase:
                     _ENTITY_ID_FIELD,
                     "__join_id",
                 )
-            return scanned
+            return prefix.detach(scanned) if prefix is not None else scanned
         if isinstance(plan, ExpandPlan):
             input_table = self._execute_logical_plan_node(
                 plan.input,
@@ -1530,35 +1592,15 @@ class CypherQueryUseCase:
                 adjacency_loader=adjacency_loader,
                 edge_property_loader=edge_property_loader,
                 node_property_loader=node_property_loader,
+                terminal_projection=terminal_projection,
             )
             step = _expand_plan_step(plan)
-            edge_table = _edge_match_table(
-                state.edge_table,
-                plan.edge_variable,
-                step,
-                requested_fields=plan.edge_requested_fields,
-                adjacency_by_source_loader=adjacency_loader,
-                edge_property_loader=edge_property_loader,
-                source_ids=input_table[_binding_column_name(plan.start_variable, _NODE_ID_FIELD)],
+            terminal = (
+                terminal_projection
+                if terminal_projection is not None
+                and terminal_projection.variable == plan.end_variable
+                else None
             )
-            if not _uses_typed_adjacency_path(
-                step, plan.edge_requested_fields
-            ) or _has_relationship_type_alternatives(step):
-                edge_table = _apply_edge_pattern_filter(edge_table, plan.edge_variable, step)
-            edge_table = _apply_where_predicate_table(
-                edge_table,
-                cast(WherePredicate | None, plan.edge_pushdown_predicate),
-                nodes=state.node_table,
-                edges=state.edge_table,
-                tabular=self._tabular,
-                adjacency_by_source_loader=adjacency_loader,
-                node_property_loader=node_property_loader,
-                edge_property_loader=edge_property_loader,
-            )
-            if plan.compact_bindings:
-                edge_table = _drop_unused_binding_fields(
-                    edge_table, plan.edge_variable, plan.edge_requested_fields, "type"
-                )
             current_endpoint, next_endpoint = (
                 ("source", "target") if plan.direction == "outgoing" else ("target", "source")
             )
@@ -1573,6 +1615,36 @@ class CypherQueryUseCase:
             # Label-only constraints can be checked on the destination before
             # the join. Inline property comparisons keep their existing timing.
             filter_destination = plan.compact_bindings and not step.node.properties
+
+            def load_edges() -> pa.Table:
+                edges = _edge_match_table(
+                    state.edge_table,
+                    plan.edge_variable,
+                    step,
+                    requested_fields=plan.edge_requested_fields,
+                    adjacency_by_source_loader=adjacency_loader,
+                    edge_property_loader=edge_property_loader,
+                    source_ids=input_table[prefix_key],
+                )
+                if not _uses_typed_adjacency_path(
+                    step, plan.edge_requested_fields
+                ) or _has_relationship_type_alternatives(step):
+                    edges = _apply_edge_pattern_filter(edges, plan.edge_variable, step)
+                edges = _apply_where_predicate_table(
+                    edges,
+                    cast(WherePredicate | None, plan.edge_pushdown_predicate),
+                    nodes=state.node_table,
+                    edges=state.edge_table,
+                    tabular=self._tabular,
+                    adjacency_by_source_loader=adjacency_loader,
+                    node_property_loader=node_property_loader,
+                    edge_property_loader=edge_property_loader,
+                )
+                if plan.compact_bindings:
+                    edges = _drop_unused_binding_fields(
+                        edges, plan.edge_variable, plan.edge_requested_fields, "type"
+                    )
+                return edges
 
             def join_edges(prefixes: pa.Table, edges: pa.Table) -> pa.Table:
                 matched = self._tabular.inner_join(
@@ -1606,33 +1678,79 @@ class CypherQueryUseCase:
                     )
                 return joined
 
-            window = terminal_projection.window if terminal_projection is not None else None
+            window = terminal.window if terminal is not None else None
+            edge_table = None
             batches = None
+            ranges = None
             if window is not None:
                 from grapharrow.use_cases.cypher_traversal_projection import (
                     bounded_expansion_batches,
+                    typed_endpoint_ranges,
                 )
 
-                batches = bounded_expansion_batches(
-                    input_table, edge_table, prefix_key, current_edge_key
-                )
+                if (
+                    step.rel_type is not None
+                    and not _has_relationship_type_alternatives(step)
+                    and plan.edge_requested_fields == set()
+                    and plan.edge_pushdown_predicate is None
+                    and not step.properties
+                ):
+                    index = self._graph_service.adjacency_for_state(state, prepared_only=True)
+                    if index is not None:
+                        ranges = typed_endpoint_ranges(
+                            index,
+                            state.edge_table,
+                            step,
+                            "src_id" if current_endpoint == "source" else "dst_id",
+                        )
+                        if ranges is not None and ranges.contiguous_offset is not None:
+                            batch_edges = _typed_adjacency_binding_table(
+                                state.edge_table,
+                                plan.edge_variable,
+                                rel_type=step.rel_type,
+                                include_type=False,
+                            )
+                            batches = bounded_expansion_batches(
+                                input_table,
+                                batch_edges,
+                                prefix_key,
+                                current_edge_key,
+                                ranges=ranges,
+                            )
+                        else:
+                            ranges = None
+                if ranges is None:
+                    edge_table = load_edges()
+                    batches = bounded_expansion_batches(
+                        input_table, edge_table, prefix_key, current_edge_key
+                    )
             candidate_ids = None
             matched = None
             if batches is None:
+                if edge_table is None:
+                    edge_table = load_edges()
                 matched = join_edges(input_table, edge_table)
                 # A broad frontier does not need another pass over the matches.
                 if matched.num_rows * 4 < state.node_table.num_rows:
                     candidate_ids = pc.unique(matched[next_edge_key])
+            prefix = (
+                terminal_projection.prefixes.get(plan.end_variable) if terminal_projection else None
+            )
+            requested = plan.end_requested_fields
+            if prefix is not None:
+                requested = prefix.prepare(step.node, requested, node_property_loader)
             next_nodes = _node_binding_table(
                 state.node_table,
                 plan.end_variable,
-                requested_fields=plan.end_requested_fields,
+                requested_fields=requested,
                 pattern=step.node,
                 node_property_loader=node_property_loader,
                 candidate_ids=candidate_ids,
             )
-            if terminal_projection is not None and terminal_projection.reuse_binding:
-                next_nodes = terminal_projection.detach(next_nodes)
+            if prefix is not None:
+                next_nodes = prefix.detach(next_nodes)
+            if terminal is not None and terminal.reuse_binding:
+                next_nodes = terminal.detach(next_nodes)
             if filter_destination:
                 next_nodes = _apply_node_pattern_filter(next_nodes, step.node)
             if plan.compact_bindings:
@@ -1642,8 +1760,8 @@ class CypherQueryUseCase:
                 )
             if (
                 batches is not None
-                and terminal_projection is not None
-                and terminal_projection.can_batch(input_table, next_nodes)
+                and terminal is not None
+                and terminal.can_batch(input_table, next_nodes)
             ):
                 assert window is not None
                 order, bound = window
@@ -1658,6 +1776,8 @@ class CypherQueryUseCase:
                 assert best is not None
                 return best
             if matched is None:
+                if edge_table is None:
+                    edge_table = load_edges()
                 matched = join_edges(input_table, edge_table)
             matched = join_nodes(matched, next_nodes)
             return _apply_where_predicate_table(
@@ -2376,7 +2496,9 @@ class CypherQueryUseCase:
             limit=query.limit,
         )
 
-    def _execute_match_with(self, query: CompiledMatchWithQuery) -> QueryResult:
+    def _execute_match_with(
+        self, query: CompiledMatchWithQuery, *, state: GraphTabularState | None = None
+    ) -> QueryResult:
         """Execute this query shape and return the result needed by the caller."""
         logical_plan = (
             _build_match_with_logical_plan(query)
@@ -2384,19 +2506,30 @@ class CypherQueryUseCase:
             else None
         )
         if logical_plan is not None:
-            planned = self._execute_match_logical_plan(logical_plan)
-            if planned.query_result is not None:
-                return cast(QueryResult, planned.query_result)
-            assert planned.table is not None
-            return self._finalize_table_query_result(
-                query.return_items,
-                planned.table,
-                distinct=False if planned.planned_distinct else query.return_distinct,
-                order_by=None if planned.planned_order_window else query.return_order_by,
-                skip=None if planned.planned_order_window else query.return_skip,
-                limit=None if planned.planned_order_window else query.return_limit,
+            lease = (
+                self._graph_service.borrow_tabular_state(
+                    include_edges=_match_requires_edges(
+                        query.match_patterns, query.match_where_predicate
+                    ),
+                )
+                if state is None
+                else nullcontext(state)
             )
-        state = self._graph_service.load_tabular_state()
+            with lease as state:
+                planned = self._execute_match_logical_plan(logical_plan, state=state)
+                if planned.query_result is not None:
+                    return cast(QueryResult, planned.query_result)
+                assert planned.table is not None
+                return self._finalize_table_query_result(
+                    query.return_items,
+                    planned.table,
+                    distinct=False if planned.planned_distinct else query.return_distinct,
+                    order_by=None if planned.planned_order_window else query.return_order_by,
+                    skip=None if planned.planned_order_window else query.return_skip,
+                    limit=None if planned.planned_order_window else query.return_limit,
+                )
+        if state is None:
+            state = self._graph_service.load_tabular_state()
         adjacency_loader = self._adjacency_loader_for_state(state)
         node_property_loader = self._node_property_loader_for_state(state)
         edge_property_loader = self._edge_property_loader_for_state(state)
@@ -2649,11 +2782,13 @@ class CypherQueryUseCase:
         return_items: tuple[ReturnItem, ...] = (),
         order_by: tuple[OrderByItem, ...] | None = None,
         extra_required_fields: Mapping[str, set[str]] | None = None,
+        state: GraphTabularState | None = None,
     ) -> pa.Table:
         """Produce binding rows for this pattern against the current graph state."""
-        state = self._graph_service.load_tabular_state(
-            include_edges=_match_requires_edges(patterns, where_predicate)
-        )
+        if state is None:
+            state = self._graph_service.load_tabular_state(
+                include_edges=_match_requires_edges(patterns, where_predicate)
+            )
         adjacency_loader = self._adjacency_loader_for_state(state)
         node_property_loader = self._node_property_loader_for_state(state)
         edge_property_loader = self._edge_property_loader_for_state(state)
@@ -8085,8 +8220,16 @@ def _build_aggregate_table_from_table(
         for item in return_items
         if item.aggregate_transform is not None
     }
+    collections = {item.expression for item in return_items if item.aggregate == "collect"}
     for source_name, expression in aggregate_output_columns:
         values = aggregated[source_name]
+        if expression in collections and pc.list_flatten(values).null_count:
+            # Arrow's list aggregate includes nulls. WITH must expose the same
+            # non-null list as RETURN before evaluating size or other consumers.
+            values = pa.array(
+                [[value for value in group if value is not None] for group in values.to_pylist()],
+                type=values.type,
+            )
         transform = transform_by_expression.get(expression)
         if transform is not None:
             values = _apply_aggregate_transform_array(values, transform)

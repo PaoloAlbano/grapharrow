@@ -7,6 +7,7 @@ from grapharrow.app import GraphArrowApplication, build_application
 from grapharrow.config import GraphArrowSettings
 from grapharrow.domain.records import EdgeRecord, NodeRecord
 from grapharrow.use_cases import cypher as core
+from grapharrow.use_cases import cypher_ranked_traversal as ranked
 from grapharrow.use_cases import cypher_traversal_aggregate as traversal
 from grapharrow.use_cases import cypher_traversal_projection as projection
 from grapharrow.use_cases.cypher_pipeline import ReadRuntime
@@ -435,6 +436,286 @@ def test_ordered_two_hop_expansion_bounds_join_batches(
     assert joined_rows == [8]
     monkeypatch.setattr(projection, "split_terminal_projection", lambda query: (query, None))
     assert run(windows[0]).rows == mixed
+
+
+def test_ordered_batches_reuse_snapshot_adjacency_ranges(
+    traversal_app: GraphArrowApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    graph = traversal_app.use_cases.graph
+    run = traversal_app.use_cases.cypher.execute
+    run("MATCH ()-[r:ALSO]->() DELETE r")
+    monkeypatch.setattr(projection, "_WINDOW_JOIN_BATCH_ROWS", 2)
+    monkeypatch.setattr(projection, "_WINDOW_JOIN_MIN_ROWS", 2)
+    with graph.borrow_tabular_state() as state:
+        index = graph.adjacency_for_state(state)
+        assert index is not None
+        index.relationship_types(state.edge_table)
+    indexed = []
+    batch = projection.bounded_expansion_batches
+
+    def observe(*args, **kwargs):
+        ranges = kwargs.get("ranges")
+        result = batch(*args, **kwargs)
+        indexed.append(ranges is not None and result is not None)
+        return result
+
+    monkeypatch.setattr(projection, "bounded_expansion_batches", observe)
+    queries = (
+        "MATCH (a:Start)-[:LINK]->(b:Node)-[:LINK]->(c:Finish) ",
+        "MATCH (a:Finish)-[:LINK]->(b:Finish)<-[:LINK]-(c:Node) ",
+    )
+    page = "RETURN c.score AS score ORDER BY id(a), id(b), id(c) SKIP 1 LIMIT 4"
+    actual = [run(query + page).rows for query in queries]
+    assert indexed == [True, True]
+    assert all(actual)
+    monkeypatch.setattr(projection, "typed_endpoint_ranges", lambda *args: None)
+    assert [run(query + page).rows for query in queries] == actual
+    run("MATCH (a:Start), (c:Finish {score:5}) CREATE (a)-[:LINK]->(c)")
+    with graph.borrow_tabular_state() as state:
+        assert graph.adjacency_for_state(state, prepared_only=True) is None
+
+
+def test_ranked_traversal_keeps_ties_duplicates_nulls_and_skip(
+    traversal_app: GraphArrowApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = traversal_app.use_cases.cypher.execute
+    run("MATCH (c:Finish {score:5}) SET c.score = -3")
+    queries = (
+        "MATCH (a:Start)-[:LINK]->(b:Node)-[:LINK]->(c:Finish) ",
+        "MATCH (a:Finish)-[:LINK]->(b:Finish)<-[:LINK]-(c:Node) ",
+        "MATCH (a:Start)-[:LINK]->(b:Node)-[:ALSO]->(c:Finish) ",
+    )
+    page = (
+        "RETURN a.score AS source, c.payload AS payload ORDER BY c.score DESC, id(a), id(b), id(c) "
+    )
+    queries = tuple(query + page + "SKIP 1 LIMIT 6" for query in queries) + (
+        queries[0] + page + "LIMIT 2",
+    )
+    expected = [run(query).rows for query in queries]
+    monkeypatch.setattr(ranked, "_MIN_INDEXED_EDGES", 0)
+    monkeypatch.setattr(ranked, "_PROBE_TERMINALS", 1)
+    attempts = []
+    probe = ranked._probe
+
+    def observe(executor, destinations, *args):
+        attempts.append(destinations["c.__id"].to_pylist())
+        return probe(executor, destinations, *args)
+
+    monkeypatch.setattr(ranked, "_probe", observe)
+    assert [run(query).rows for query in queries] == expected
+    assert attempts
+    attempts.clear()
+    assert run(queries[-1]).rows == expected[-1] == ({"source": 8, "payload": [1, 2]},) * 2
+    assert attempts == [[9, 42]]
+    monkeypatch.setattr(ranked, "_MAX_PROBED_TERMINALS", 1)
+    attempts.clear()
+    assert run(queries[-1]).rows == expected[-1]
+    assert attempts == []
+
+
+def test_terminal_only_order_probes_unique_scores_and_falls_back_on_ties(
+    traversal_app: GraphArrowApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = traversal_app.use_cases.cypher.execute
+    run("MATCH (b:Finish {score:-3}), (c:Finish {score:5}) CREATE (b)-[:LINK]->(c)")
+    query = (
+        "MATCH (a:Start)-[:LINK]->(b:Node)-[:LINK]->(c:Finish) "
+        "RETURN c.payload AS payload ORDER BY c.score DESC SKIP 1 LIMIT 1"
+    )
+    expected = run(query)
+    monkeypatch.setattr(ranked, "_MIN_INDEXED_EDGES", 0)
+    monkeypatch.setattr(ranked, "_PROBE_TERMINALS", 1)
+    probe = ranked._probe
+    visited = []
+
+    def observe(executor, destinations, *args):
+        visited.extend(destinations["c.__id"].to_pylist())
+        return probe(executor, destinations, *args)
+
+    monkeypatch.setattr(ranked, "_probe", observe)
+    assert run(query) == expected
+    assert expected.rows == ({"payload": [3]},)
+    assert visited == [42]
+
+    run("MATCH (c:Finish {score:5}) SET c.score = -3")
+    visited.clear()
+    actual = run(query)
+    assert not visited
+    monkeypatch.setattr(ranked, "try_ranked_traversal", lambda *args: None)
+    assert run(query) == actual
+
+
+def test_ranked_traversal_scans_payload_only_for_selected_ids(
+    traversal_app: GraphArrowApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    graph = traversal_app.use_cases.graph
+    run = traversal_app.use_cases.cypher.execute
+    run("MATCH (b:Finish {score:-3}), (c:Finish {score:5}) CREATE (b)-[:LINK]->(c)")
+    run("MATCH (b:Finish {score:-3}) SET b.payload = 'different type'")
+    query = (
+        "MATCH (a:Start)-[:LINK]->(b:Node)-[:LINK]->(c:Finish) "
+        "RETURN c.payload AS payload ORDER BY c.score DESC SKIP 1 LIMIT 1"
+    )
+    expected = run(query)
+    calls = []
+    builds = []
+    load = graph.load_node_property_table
+    prepare = graph.prepare_node_property_scan
+    load_projection = traversal_app.repositories.graph.load_node_property_projection
+
+    def observe(**kwargs):
+        if kwargs["label"] == "Finish":
+            calls.append((kwargs["columns"], kwargs["predicates"]))
+        return load(**kwargs)
+
+    def observe_prepare(**kwargs):
+        schema, scan = prepare(**kwargs)
+        if scan is None or kwargs["label"] != "Finish":
+            return schema, scan
+
+        def observed_scan(columns, predicates):
+            calls.append((columns, predicates))
+            return scan(columns, predicates)
+
+        return schema, observed_scan
+
+    def observe_build(*args, **kwargs):
+        if kwargs["label"] == "Finish":
+            builds.append(kwargs["label"])
+        return load_projection(*args, **kwargs)
+
+    graph.snapshot_tables.max_bytes = 0
+    monkeypatch.setattr(graph, "load_node_property_table", observe)
+    monkeypatch.setattr(graph, "prepare_node_property_scan", observe_prepare)
+    monkeypatch.setattr(
+        traversal_app.repositories.graph, "load_node_property_projection", observe_build
+    )
+    monkeypatch.setattr(ranked, "_MIN_INDEXED_EDGES", 0)
+    assert run(query) == expected
+    assert [columns for columns, _ in calls] == [["node_id", "score"], ["node_id", "payload"]]
+    assert not calls[0][1]
+    assert len(calls[1][1]) == 1
+    predicate = calls[1][1][0]
+    assert (predicate.column, predicate.operator, predicate.value) == ("node_id", "in", (42,))
+    assert expected.rows == ({"payload": [3]},)
+    assert builds == (["Finish"] if traversal_app.settings.storage_backend == "delta" else [])
+
+
+def test_edge_buffers_and_index_survive_a_node_only_commit(
+    traversal_app: GraphArrowApplication,
+) -> None:
+    graph = traversal_app.use_cases.graph
+    run = traversal_app.use_cases.cypher.execute
+    with graph.borrow_tabular_state() as original:
+        index = graph.adjacency_for_state(original)
+        assert index is not None
+        index.relationship_types(original.edge_table)
+        run("MATCH (n:Start) SET n.marker = 'changed'")
+        with graph.borrow_tabular_state() as changed_nodes:
+            assert original.snapshot.snapshot_id != changed_nodes.snapshot.snapshot_id
+            assert changed_nodes.edge_table is original.edge_table
+            assert graph.adjacency_for_state(changed_nodes, prepared_only=True) is index
+        run("MATCH ()-[r:LINK]->() SET r.marker = 'changed'")
+        with graph.borrow_tabular_state() as changed_edges:
+            assert changed_edges.edge_table.num_rows == original.edge_table.num_rows
+            assert changed_edges.edge_table is not original.edge_table
+            assert graph.adjacency_for_state(changed_edges, prepared_only=True) is None
+            assert graph.adjacency_for_state(original, prepared_only=True) is index
+
+
+def test_ordered_fallback_batches_wide_prefixes_for_larger_windows(
+    traversal_app: GraphArrowApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = traversal_app.use_cases.cypher
+    run = executor.execute
+    run("MATCH (a:Start) SET a.body = $body", {"body": "x" * 2048})
+    query = (
+        "MATCH (a:Start)-[:LINK]->(b:Node)-[:LINK]->(c:Finish) "
+        "RETURN a.body AS body, id(c) AS terminal "
+        "ORDER BY id(a), id(b), id(c) SKIP 1 LIMIT 300"
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(projection, "split_terminal_projection", lambda query: (query, None))
+        expected = run(query)
+    assert len(expected.rows) == 5
+    batches = []
+    join = executor._tabular.inner_join
+
+    def observe(left, right, **kwargs):
+        result = join(left, right, **kwargs)
+        if kwargs["left_keys"] == "b.__id":
+            batches.append(result.num_rows)
+        return result
+
+    split = projection.split_terminal_projection
+
+    def retain_prefixes(query):
+        scan, deferred = split(query)
+        assert deferred is not None
+        deferred.prefixes.clear()
+        return scan, deferred
+
+    monkeypatch.setattr(projection, "split_terminal_projection", retain_prefixes)
+    monkeypatch.setattr(projection, "_WINDOW_JOIN_BATCH_BYTES", 1024)
+    monkeypatch.setattr(executor._tabular, "inner_join", observe)
+    assert run(query) == expected
+    assert len(batches) > 1 and max(batches) == 1
+
+
+def test_ordered_windows_gather_start_and_middle_payloads_after_sorting(
+    traversal_app: GraphArrowApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = traversal_app.use_cases.cypher
+    run = executor.execute
+    run("MATCH (n:Start) SET n.body = $body", {"body": "x" * 2048})
+    run("MATCH (n:Node {score:-3}) SET n.body = [1, 2]")
+    query = (
+        "MATCH (a:Node)-[:LINK]->(b:Node)-[:LINK]->(c:Finish) "
+        "RETURN a.body AS source, b.body AS middle, c.payload AS payload ORDER BY "
+    )
+    queries = [
+        query + order + " SKIP 1 LIMIT 3"
+        for order in (
+            "id(a), id(b), id(c)",
+            "c.score DESC, id(a), id(b), id(c)",
+            "b.score DESC, id(a), id(b), id(c)",
+        )
+    ]
+    with monkeypatch.context() as patch:
+        patch.setattr(projection, "split_terminal_projection", lambda query: (query, None))
+        expected = [run(text) for text in queries]
+    assert all(len(result.rows) == 3 for result in expected)
+    restore = projection.DeferredNodeProperties.restore
+    scanned = []
+    prepared = []
+    join = executor._tabular.inner_join
+    graph = traversal_app.use_cases.graph
+    prepare = graph.prepare_node_property_scan
+
+    def observe_join(left, right, **kwargs):
+        for name in ("a.body", "b.body"):
+            assert name not in left.column_names and name not in right.column_names
+        return join(left, right, **kwargs)
+
+    def observe_restore(deferred, window, *args):
+        if deferred.variable in {"a", "b"}:
+            assert deferred.selected_scan is not None
+            scanned.append(deferred.variable)
+        return restore(deferred, window, *args)
+
+    def observe_prepare(**kwargs):
+        if kwargs["label"] == "Node":
+            prepared.append(kwargs["label"])
+        return prepare(**kwargs)
+
+    graph.snapshot_tables.max_bytes = 0
+    monkeypatch.setattr(graph, "prepare_node_property_scan", observe_prepare)
+    monkeypatch.setattr(executor._tabular, "inner_join", observe_join)
+    monkeypatch.setattr(projection.DeferredNodeProperties, "restore", observe_restore)
+    monkeypatch.setattr(ranked, "_MIN_INDEXED_EDGES", 0)
+    assert [run(text) for text in queries] == expected
+    assert scanned == ["a", "b"] * len(queries)
+    assert prepared == ["Node"] * len(queries)
 
 
 def test_fixed_hop_joins_prune_unused_metadata_without_losing_bindings(

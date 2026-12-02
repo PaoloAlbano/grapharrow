@@ -115,6 +115,99 @@ def test_narrow_reader_scan_never_loads_canonical_graph(
 
 
 @pytest.mark.parametrize("backend", ["native", "delta"])
+def test_ordered_distinct_and_grouped_pipelines_reuse_tabular_matching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    if backend == "delta":
+        pytest.importorskip("deltalake")
+    app = build_application(
+        tmp_path / backend, settings=GraphArrowSettings(storage_backend=backend)
+    )
+    execute = app.use_cases.cypher.execute
+    execute(
+        "CREATE (a:Person {name:'a', anchor:true, country:'IT'}), "
+        "(b:Person {name:'b', country:'IT'}), (c:Person {name:'c'}), "
+        "(d:Person {name:'d', country:'IT'}), (:Person {name:'alone'}), "
+        "(a)-[:KNOWS]->(b), (a)-[:KNOWS]->(b), (b)-[:KNOWS]->(c), "
+        "(a)-[:KNOWS]->(c), (b)-[:FOLLOWS]->(d), (d)-[:KNOWS]->(b)"
+    )
+    queries = (
+        "MATCH (n:Person) RETURN DISTINCT n.country ORDER BY n.country DESC LIMIT 2",
+        "MATCH (a:Person)-[:KNOWS*1..5]->(c:Person) WHERE a.anchor=true "
+        "RETURN DISTINCT c.name ORDER BY c.name LIMIT 2",
+        "MATCH (a:Person)-[*1..3]->(c:Person) WHERE a.anchor=true "
+        "RETURN DISTINCT a.name, c.name ORDER BY a.name, c.name SKIP 1 LIMIT 2",
+        "MATCH (a:Person) OPTIONAL MATCH (a)-[r:KNOWS]->(b:Person) "
+        "RETURN DISTINCT a.name, type(r), b.name ORDER BY a.name, type(r), b.name LIMIT 10",
+        "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS|FOLLOWS]->(c:Person) "
+        "WHERE a.anchor=true AND NOT EXISTS { (a)-[:KNOWS]->(c) } "
+        "RETURN DISTINCT a.name, c.name ORDER BY a.name, c.name LIMIT 10",
+        "MATCH (p:Person) WITH p.country AS country, count(*) AS total "
+        "RETURN country,total ORDER BY total DESC,country LIMIT 10",
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.anchor=true "
+        "WITH a.name AS name, collect(b.name) AS neighbors "
+        "RETURN name, size(neighbors) AS total ORDER BY name LIMIT 10",
+        "MATCH (a:Person)-[:KNOWS]->(b:Person)<-[:KNOWS]-(rec:Person) WHERE a.anchor=true "
+        "WITH rec,collect(b.country) AS countries,count(*) AS total "
+        "RETURN rec.name,countries,total ORDER BY total DESC,rec.name LIMIT 10",
+    )
+    with monkeypatch.context() as patch:
+        patch.setenv("GRAPHARROW_DISABLE_CYPHER_COLUMNAR", "1")
+        expected = [execute(query) for query in queries]
+    assert expected[0].rows == ({"n.country": None}, {"n.country": "IT"})
+    assert expected[1].rows == ({"c.name": "b"}, {"c.name": "c"})
+    assert expected[2].rows == (
+        {"a.name": "a", "c.name": "c"},
+        {"a.name": "a", "c.name": "d"},
+    )
+    assert {"a.name": "alone", "type(r)": None, "b.name": None} in expected[3].rows
+    assert expected[4].rows == ({"a.name": "a", "c.name": "d"},)
+
+    def forbid_records(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("A supported read materialized the complete graph as records")
+
+    monkeypatch.setattr(app.use_cases.graph, "load_state", forbid_records)
+    assert [execute(query) for query in queries] == expected
+
+
+@pytest.mark.parametrize("backend", ["native", "delta"])
+def test_tabular_pipeline_preserves_mixed_numeric_and_signed_zero_distinct(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    if backend == "delta":
+        pytest.importorskip("deltalake")
+    app = build_application(
+        tmp_path / backend, settings=GraphArrowSettings(storage_backend=backend)
+    )
+    graph, cypher = app.use_cases.graph, app.use_cases.cypher
+    graph.publish_records(
+        previous_state=graph.load_state(),
+        new_nodes=(
+            NodeRecord(1, ("Source",), {"selected": True}),
+            NodeRecord(2, ("Target",), {"value": 2**53 + 1}),
+            NodeRecord(3, ("Target",), {"value": float(2**53)}),
+            NodeRecord(4, ("Zero",), {"value": -0.0}),
+            NodeRecord(5, ("Zero",), {"value": 0.0}),
+        ),
+        new_edges=(EdgeRecord(1, "LINK", 1, 2, {}), EdgeRecord(2, "LINK", 1, 3, {})),
+    )
+    queries = (
+        "MATCH (a:Source)-[:LINK]->(b:Target) WHERE a.selected=true "
+        "RETURN DISTINCT b.value ORDER BY b.value",
+        "MATCH (n:Zero) RETURN DISTINCT n.value ORDER BY n.value",
+    )
+    with monkeypatch.context() as patch:
+        patch.setenv("GRAPHARROW_DISABLE_CYPHER_COLUMNAR", "1")
+        expected = [cypher.execute(query) for query in queries]
+    results = [cypher.execute(query) for query in queries]
+    assert results == expected
+    assert len(results[0].rows) == 2
+    assert type(results[0].rows[1]["b.value"]) is int
+    assert len(results[1].rows) == 1
+    assert math.copysign(1, results[1].rows[0]["n.value"]) == -1
+
+
+@pytest.mark.parametrize("backend", ["native", "delta"])
 def test_fixed_hop_count_pipelines_preserve_duplicates_and_optional_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:

@@ -124,6 +124,62 @@ def test_node_point_set_limit_and_result_errors_leave_atomic_state(
     assert cypher.execute("MATCH (n:Person) RETURN n.rank AS rank").rows == ({"rank": 2},)
 
 
+def test_delta_reuses_compatible_label_ranges_and_preserves_global_types(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("deltalake")
+    from grapharrow.storage.delta_graph import DeltaGraphStore
+
+    app = build_application(
+        tmp_path / "graph", settings=GraphArrowSettings(storage_backend="delta")
+    )
+    graph, cypher = app.use_cases.graph, app.use_cases.cypher
+    store = app.repositories.graph
+    assert isinstance(store, DeltaGraphStore)
+    high = NODE_RANGE_SIZE + 1
+    graph.publish_records(
+        previous_state=graph.load_state(),
+        new_nodes=(
+            NodeRecord(1, ("Person",), {"rank": 1}),
+            NodeRecord(high, ("Person",), {"rank": 2, "tag": "second"}),
+        ),
+        new_edges=(),
+    )
+    before = graph.capture_snapshot()
+    builds = []
+    load_range = store._load_node_property_range
+
+    def observe(ref, partition):
+        builds.append(partition)
+        return load_range(ref, partition)
+
+    monkeypatch.setattr(store, "_load_node_property_range", observe)
+    previous = graph.load_node_property_table(snapshot=before, label="Person")
+    assert len(builds) == 2
+    assert previous["tag"].to_pylist() == [None, "second"]
+    builds.clear()
+    cypher.execute("MATCH (n:Person) WHERE id(n)=$id SET n.rank=3", {"id": high})
+    after = graph.capture_snapshot()
+    changed = graph.load_node_property_table(snapshot=after, label="Person")
+    assert len(builds) == 1
+    assert changed["rank"].to_pylist() == [1, 3]
+    assert (
+        changed["rank"].chunk(0).buffers()[1].address
+        == previous["rank"].chunk(0).buffers()[1].address
+    )
+    assert graph.load_node_property_table(snapshot=before, label="Person").equals(previous)
+
+    cypher.execute("MATCH (n:Person) WHERE id(n)=$id SET n.rank=3.5", {"id": high})
+    mixed = graph.capture_snapshot()
+    actual = graph.load_node_property_table(snapshot=mixed, label="Person")
+    with monkeypatch.context() as patch:
+        patch.setattr(graph.snapshot_tables, "max_bytes", 0)
+        reference = graph.load_node_property_table(snapshot=mixed, label="Person")
+    assert actual.equals(reference, check_metadata=True)
+    assert actual["rank"].to_pylist() == [1.0, 3.5]
+    assert actual.schema.field("rank").metadata == {b"grapharrow.encoding": b"lossy"}
+
+
 def test_delta_converts_an_unsplit_node_partition_without_changing_history(tmp_path: Path) -> None:
     pytest.importorskip("deltalake")
     from grapharrow.repositories.graph import _nodes_table

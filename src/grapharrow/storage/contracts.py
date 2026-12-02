@@ -37,6 +37,8 @@ from grapharrow.storage.models import (
     VerificationReport,
 )
 
+NodePropertyScan: TypeAlias = Callable[[list[str] | None, tuple[ScanPredicate, ...]], pa.Table]
+
 if TYPE_CHECKING:
     from grapharrow.use_cases.graph import GraphState
 
@@ -104,6 +106,10 @@ class GraphStore(Protocol):
         ...
 
     def load_node_table(self, files: tuple[DatasetFile, ...]) -> pa.Table: ...
+
+    def edge_cache_files(self, files: tuple[DatasetFile, ...]) -> tuple[DatasetFile, ...]:
+        """Identify immutable edge data in canonical range order for caching."""
+        ...
 
     def load_edge_table(
         self, files: tuple[DatasetFile, ...], *, topology_only: bool = False
@@ -177,6 +183,12 @@ class GraphStore(Protocol):
     def load_node_property_schema(
         self, files: tuple[DatasetFile, ...], *, label: str
     ) -> pa.Schema: ...
+
+    def prepare_node_property_scan(
+        self, files: tuple[DatasetFile, ...], *, label: str
+    ) -> tuple[pa.Schema, NodePropertyScan | None]:
+        """Inspect the schema and retain an in-memory projection if needed across scans."""
+        ...
 
     def load_edge_property_table(
         self,

@@ -36,7 +36,7 @@ from grapharrow.repositories.graph import (
     edge_records_from_table,
     node_records_from_table,
 )
-from grapharrow.storage.contracts import EdgePropertySource
+from grapharrow.storage.contracts import EdgePropertySource, NodePropertyScan
 
 _EDGE_RANGE_GROUP_SIZE = 32
 _MIN_GROUPED_EDGE_RANGES = 4 * _EDGE_RANGE_GROUP_SIZE
@@ -93,13 +93,15 @@ class DeltaGraphStore:
         read_partition: Callable[[SnapshotId, str, list[str], object], pa.Table],
         *,
         edge_ranges: Callable[[SnapshotId], tuple[DeltaEdgeRange, ...]],
-        node_files: Callable[[SnapshotId], tuple[DatasetFile, ...]],
+        node_partitions: Callable[[SnapshotId], dict[str, tuple[DatasetFile, ...]]],
+        read_node_range: Callable[[SnapshotId, str, list[str], object], pa.Table],
         snapshot_tables: SnapshotTableCache,
         filter_pushdown_enabled: bool,
     ) -> None:
         self._read_partition = read_partition
         self._edge_ranges = edge_ranges
-        self._node_files = node_files
+        self._node_partitions = node_partitions
+        self._read_node_range = read_node_range
         self._snapshot_tables = snapshot_tables
         self._filter_pushdown_enabled = filter_pushdown_enabled
 
@@ -107,15 +109,13 @@ class DeltaGraphStore:
         if not files:
             return ()
         ref = files[0]
-        active = self._node_files(_snapshot_id(ref))
+        active = tuple(
+            item for group in self._node_partitions(_snapshot_id(ref)).values() for item in group
+        )
         if not active:
             return files
         if ref.kind == "node_properties":
-            label = quote(_name(ref), safe="")
-            return tuple(
-                DatasetFile(f"{item.path}#{label}", item.row_count, "node_properties")
-                for item in active
-            )
+            return _label_projection_files(active, _name(ref))
         return active
 
     def load_node_table(self, files: tuple[DatasetFile, ...]) -> pa.Table:
@@ -126,6 +126,15 @@ class DeltaGraphStore:
             .cast(NODE_SCHEMA)
             .sort_by([("node_id", "ascending")])
         )
+
+    def edge_cache_files(self, files: tuple[DatasetFile, ...]) -> tuple[DatasetFile, ...]:
+        if not files:
+            return ()
+        ranges = self._edge_ranges(_snapshot_id(files[0]))
+        physical = tuple(file for item in ranges for file in item.files)
+        if physical and sum(file.row_count for file in physical) == files[0].row_count:
+            return physical
+        return files
 
     def load_edge_table(
         self, files: tuple[DatasetFile, ...], *, topology_only: bool = False
@@ -361,8 +370,11 @@ class DeltaGraphStore:
             columns.append(pa.ListArray.from_arrays([0, len(sorted_ids)], sorted_ids))
         return pa.Table.from_arrays(columns, names=_ENDPOINT_COLUMNS)
 
-    def _nodes_for_label(self, file: DatasetFile, columns: list[str]) -> pa.Table:
-        nodes = self._read_partition(_snapshot_id(file), "nodes", columns, None)
+    def _nodes_for_label(
+        self, file: DatasetFile, columns: list[str], partition: str | None = None
+    ) -> pa.Table:
+        read = self._read_node_range if partition is not None else self._read_partition
+        nodes = read(_snapshot_id(file), partition or "nodes", columns, None)
         labels = nodes["labels"]
         indices = pc.list_parent_indices(labels.combine_chunks())
         matches = pc.equal(pc.list_flatten(labels), _name(file))
@@ -442,7 +454,36 @@ class DeltaGraphStore:
         selected = self.node_property_files(files, label=label)
         if not selected:
             return pa.table({})
-        nodes = self._nodes_for_label(selected[0], NODE_SCHEMA.names)
+        ref = selected[0]
+        if self._snapshot_tables.max_bytes:
+            partitions = self._node_partitions(_snapshot_id(ref))
+            if len(partitions) > 1:
+                try:
+                    with ExitStack() as leases:
+                        ranges = [
+                            leases.enter_context(
+                                self._snapshot_tables.borrow(
+                                    (
+                                        "node_range_properties",
+                                        _label_projection_files(files, label),
+                                    ),
+                                    partial(self._load_node_property_range, ref, partition),
+                                )
+                            )
+                            for partition, files in partitions.items()
+                        ]
+                        combined = _combine_node_property_ranges(ranges)
+                        if combined is not None:
+                            return combined
+                except (OverflowError, pa.ArrowInvalid):
+                    # The whole-label encoder can preserve values that require
+                    # a different type when observed across all partitions.
+                    pass
+        nodes = self._nodes_for_label(ref, NODE_SCHEMA.names)
+        return _node_property_table(node_records_from_table(nodes))
+
+    def _load_node_property_range(self, ref: DatasetFile, partition: str) -> pa.Table:
+        nodes = self._nodes_for_label(ref, NODE_SCHEMA.names, partition)
         return _node_property_table(node_records_from_table(nodes))
 
     def load_node_property_table(
@@ -478,6 +519,12 @@ class DeltaGraphStore:
 
     def load_node_property_schema(self, files: tuple[DatasetFile, ...], *, label: str) -> pa.Schema:
         return self.load_node_property_table(files, label=label).schema
+
+    def prepare_node_property_scan(
+        self, files: tuple[DatasetFile, ...], *, label: str
+    ) -> tuple[pa.Schema, NodePropertyScan]:
+        table = self.load_node_property_table(files, label=label)
+        return table.schema, partial(self._select, table)
 
     def load_edge_property_table(
         self,
@@ -557,6 +604,47 @@ class DeltaGraphStore:
 
     node_records_from_table = staticmethod(node_records_from_table)
     edge_records_from_table = staticmethod(edge_records_from_table)
+
+
+def _label_projection_files(files: tuple[DatasetFile, ...], label: str) -> tuple[DatasetFile, ...]:
+    suffix = quote(label, safe="")
+    return tuple(
+        DatasetFile(f"{item.path}#{suffix}", item.row_count, "node_properties") for item in files
+    )
+
+
+def _combine_node_property_ranges(ranges: list[pa.Table]) -> pa.Table | None:
+    """Share range buffers when their non-null types and encodings agree."""
+    fields: dict[str, pa.Field] = {}
+    for table in ranges:
+        for field in table.schema:
+            old = fields.get(field.name)
+            if old is None or pa.types.is_null(old.type):
+                fields[field.name] = field
+            elif field.name == "node_id":
+                if field.metadata:
+                    fields[field.name] = field
+            elif not pa.types.is_null(field.type) and not old.equals(field, check_metadata=True):
+                return None
+
+    identity = fields.pop("node_id")
+    schema = pa.schema([identity, *(fields[name] for name in sorted(fields))])
+    return pa.concat_tables(
+        [
+            table
+            if table.schema.equals(schema, check_metadata=True)
+            else pa.Table.from_arrays(
+                [
+                    table[field.name]
+                    if field.name in table.column_names and table[field.name].type == field.type
+                    else pa.nulls(table.num_rows, type=field.type)
+                    for field in schema
+                ],
+                schema=schema,
+            )
+            for table in ranges
+        ]
+    )
 
 
 def _edge_projection(table: pa.Table) -> pa.Table:

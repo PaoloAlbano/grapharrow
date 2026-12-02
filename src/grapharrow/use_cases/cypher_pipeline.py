@@ -944,6 +944,17 @@ class ReadCompiler:
             sort_aliases = set(projected)
             for part in order.oC_SortItem():
                 expression = self.expressions.compile(part.oC_Expression(), scope | output)
+                if (
+                    body.DISTINCT() is not None
+                    and not aggregated
+                    and (
+                        expression.kind == "property"
+                        or (expression.kind == "function" and expression.value == "type")
+                    )
+                ):
+                    alias = next((name for name, item in items if item == expression), None)
+                    if alias is not None:
+                        expression = Expression("variable", alias)
                 new_aggregates = [
                     e
                     for e in _expression_nodes(expression)

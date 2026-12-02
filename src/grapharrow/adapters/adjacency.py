@@ -10,12 +10,46 @@ from dataclasses import dataclass, field
 from threading import RLock
 from typing import Any
 
+import numpy as np
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.compute as pc  # type: ignore[import-untyped]
+from numpy.typing import NDArray
 
 from grapharrow.domain import DatasetFile
 
 _DECODE_ROWS = 256
+
+
+@dataclass(frozen=True, slots=True)
+class AdjacencyRanges:
+    """A read-only view of one relationship type in a snapshot index."""
+
+    nodes: memoryview
+    offsets: memoryview
+    positions: pa.Array
+    contiguous_offset: int | None
+
+    def bounds(self, node_ids: NDArray[np.int64]) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+        """Return half-open ranges in the shared positions array."""
+        nodes = np.asarray(self.nodes)
+        offsets = np.asarray(self.offsets)
+        locations = np.searchsorted(nodes, node_ids)
+        closest = np.minimum(locations, len(nodes) - 1)
+        matches = (locations < len(nodes)) & (nodes[closest] == node_ids)
+        return offsets[locations], offsets[locations + matches]
+
+    def gather(self, edges: pa.Table, node_ids: pa.Array, *, max_rows: int) -> pa.Table | None:
+        """Gather a unique frontier only when its edge count fits the work budget."""
+        left, right = self.bounds(node_ids.to_numpy(zero_copy_only=False))
+        lengths = right - left
+        count = int(lengths.sum())
+        if count > max_rows:
+            return None
+        if count == 0:
+            return edges.slice(0, 0)
+        starts = left - (np.cumsum(lengths) - lengths)
+        indices = np.arange(count, dtype=np.int64) + np.repeat(starts, lengths)
+        return edges.take(self.positions.take(pa.array(indices)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +58,7 @@ class _Direction:
     ranges: dict[str, tuple[int, int]]
     nodes: memoryview
     offsets: memoryview
+    contiguous_offsets: dict[str, int]
 
     def positions(self, rel_type: str, node_id: int) -> pa.Array:
         start, end = self.ranges.get(rel_type, (0, 0))
@@ -74,48 +109,63 @@ class GraphAdjacency:
 
     def _prepare_locked(self, edges: pa.Table) -> tuple[_Direction, _Direction]:
         if self.outgoing is None or self.incoming is None:
-            positions = pa.array(range(edges.num_rows), type=pa.int64())
+            types = edges["rel_type"]
+            names = pc.unique(types)
+            single_type = names[0].as_py() if len(names) == 1 else None
 
             def direction(column: str) -> _Direction:
-                keys = pa.table(
-                    {"type": edges["rel_type"], "node_id": edges[column], "position": positions}
-                )
-                order = pc.sort_indices(
-                    keys,
-                    sort_keys=[
-                        ("type", "ascending"),
-                        ("node_id", "ascending"),
-                        ("position", "ascending"),
-                    ],
-                )
-                ordered = keys.take(order).combine_chunks()
-                nodes, types = ordered["node_id"].chunk(0), ordered["type"].chunk(0)
-                different = pc.or_(
-                    pc.not_equal(nodes.slice(0, len(nodes) - 1), nodes.slice(1)),
-                    pc.not_equal(types.slice(0, len(types) - 1), types.slice(1)),
-                )
+                endpoints = edges[column]
+                if single_type is not None:
+                    order = pc.sort_indices(endpoints)
+                else:
+                    order = pc.sort_indices(
+                        pa.table({"type": types, "node_id": endpoints}),
+                        sort_keys=[("type", "ascending"), ("node_id", "ascending")],
+                    )
+                # Arrow's stable sort preserves canonical position inside each group.
+                positions = order.cast(pa.int64())
+                nodes = endpoints.take(order).combine_chunks()
+                different = pc.not_equal(nodes.slice(0, len(nodes) - 1), nodes.slice(1))
+                if single_type is None:
+                    ordered_types = types.take(order).combine_chunks()
+                    different = pc.or_(
+                        different,
+                        pc.not_equal(
+                            ordered_types.slice(0, len(nodes) - 1), ordered_types.slice(1)
+                        ),
+                    )
                 starts = pa.concat_arrays(
                     [
                         pa.array([0], type=pa.int64()),
                         pc.add(pc.indices_nonzero(different).cast(pa.int64()), 1),
                     ]
                 )
-                grouped_types = pc.run_end_encode(types.take(starts))
-                ranges = {}
-                start = 0
-                for rel_type, end in zip(
-                    grouped_types.values.to_pylist(),
-                    grouped_types.run_ends.to_pylist(),
-                    strict=True,
-                ):
-                    ranges[rel_type] = (start, end)
-                    start = end
+                if single_type is not None:
+                    ranges = {single_type: (0, len(starts))}
+                else:
+                    grouped_types = pc.run_end_encode(ordered_types.take(starts))
+                    ranges = {}
+                    start = 0
+                    for rel_type, end in zip(
+                        grouped_types.values.to_pylist(),
+                        grouped_types.run_ends.to_pylist(),
+                        strict=True,
+                    ):
+                        ranges[rel_type] = (start, end)
+                        start = end
                 offsets = pa.concat_arrays([starts, pa.array([edges.num_rows], type=pa.int64())])
-                lists = pa.LargeListArray.from_arrays(offsets, ordered["position"].chunk(0))
+                lists = pa.LargeListArray.from_arrays(offsets, positions)
                 table = pa.table({"node_id": nodes.take(starts), "positions": lists})
                 node_view = memoryview(table["node_id"].chunk(0).buffers()[1]).cast("q")
                 offset_view = memoryview(lists.offsets.buffers()[1]).cast("q")
-                return _Direction(table, ranges, node_view, offset_view)
+                ordered_positions = positions.to_numpy()
+                contiguous_offsets = {}
+                for name, (begin, end) in ranges.items():
+                    start_row, end_row = offset_view[begin], offset_view[end]
+                    rows = ordered_positions[start_row:end_row]
+                    if rows[-1] - rows[0] == len(rows) - 1 and np.all(np.diff(rows) == 1):
+                        contiguous_offsets[name] = int(rows[0]) - start_row
+                return _Direction(table, ranges, node_view, offset_view, contiguous_offsets)
 
             outgoing, incoming = direction("src_id"), direction("dst_id")
             # Publish only complete structures; an interrupted build is retryable.
@@ -126,6 +176,19 @@ class GraphAdjacency:
     def relationship_types(self, edges: pa.Table) -> tuple[str, ...]:
         outgoing, _ = self._prepare(edges)
         return tuple(outgoing.ranges)
+
+    def endpoint_ranges(self, rel_type: str, column: str) -> AdjacencyRanges | None:
+        """Borrow endpoint ranges from an already prepared index."""
+        index = self.outgoing if column == "src_id" else self.incoming
+        if index is None or rel_type not in index.ranges:
+            return None
+        start, end = index.ranges[rel_type]
+        return AdjacencyRanges(
+            index.nodes[start:end],
+            index.offsets[start : end + 1],
+            index.table["positions"].chunk(0).values,
+            index.contiguous_offsets.get(rel_type),
+        )
 
     def select(
         self,
@@ -265,6 +328,23 @@ class AdjacencyIndexStore:
             OrderedDict()
         )
         self._lock = RLock()
+
+    def get_prepared(self, files: tuple[DatasetFile, ...], rows: int) -> GraphAdjacency | None:
+        """Reuse a built index without reserving or building an entry on a miss."""
+        with self._lock:
+            entry = self._entries.get(files)
+            if entry is None:
+                return None
+            index, _ = entry
+            if (
+                index is None
+                or not index.build_count
+                or rows != sum(item.row_count for item in files)
+            ):
+                return None
+            self._entries.move_to_end(files)
+            self.hits += 1
+            return index
 
     def get_or_create(
         self,

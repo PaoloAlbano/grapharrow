@@ -44,7 +44,13 @@ from grapharrow.repositories.graph import (
     _edges_table,
     _nodes_table,
 )
-from grapharrow.storage.contracts import CatalogStore, GraphStore, SnapshotStore, StorageBackend
+from grapharrow.storage.contracts import (
+    CatalogStore,
+    GraphStore,
+    NodePropertyScan,
+    SnapshotStore,
+    StorageBackend,
+)
 from grapharrow.storage.models import PointWriteReceipt
 
 
@@ -131,10 +137,17 @@ class GraphStateUseCase:
         self.property_indexes = PropertyIndexStore(property_index_max_bytes)
         self.adjacency_indexes = AdjacencyIndexStore(adjacency_index_max_bytes)
 
-    def adjacency_for_state(self, state: GraphState | GraphTabularState) -> GraphAdjacency | None:
+    def adjacency_for_state(
+        self, state: GraphState | GraphTabularState, *, prepared_only: bool = False
+    ) -> GraphAdjacency | None:
         """Reuse immutable topology positions across frontends on this application."""
+        if not self.adjacency_indexes.max_bytes or not state.edge_table.num_rows:
+            return None
+        files = self._graph_store.edge_cache_files(state.snapshot.edges)
+        if prepared_only:
+            return self.adjacency_indexes.get_prepared(files, state.edge_table.num_rows)
         return self.adjacency_indexes.get_or_create(
-            state.snapshot.edges, state.edge_table, node_count=state.node_table.num_rows
+            files, state.edge_table, node_count=state.node_table.num_rows
         )
 
     def writer_lock(self) -> AbstractContextManager[None]:
@@ -293,19 +306,20 @@ class GraphStateUseCase:
     ) -> AbstractContextManager[pa.Table]:
         """Borrow an edge projection while the caller pins its snapshot."""
         files = snapshot.edges
+        key = self._graph_store.edge_cache_files(files) if self.snapshot_tables.max_bytes else files
         if topology_only:
 
             def load_topology() -> pa.Table:
                 cached = self.snapshot_tables.project_cached(
-                    ("edges", files), EDGE_TOPOLOGY_SCHEMA.names
+                    ("edges", key), EDGE_TOPOLOGY_SCHEMA.names
                 )
                 if cached is not None:
                     return cached
                 return self._graph_store.load_edge_table(files, topology_only=True)
 
-            return self.snapshot_tables.borrow(("edge_topology", files), load_topology)
+            return self.snapshot_tables.borrow(("edge_topology", key), load_topology)
         return self.snapshot_tables.borrow(
-            ("edges", files), partial(self._graph_store.load_edge_table, files)
+            ("edges", key), partial(self._graph_store.load_edge_table, files)
         )
 
     def load_node_property_table(
@@ -393,6 +407,11 @@ class GraphStateUseCase:
     def load_node_property_schema(self, *, snapshot: SnapshotManifest, label: str) -> pa.Schema:
         """Inspect physical property encodings before enabling a columnar read."""
         return self._graph_store.load_node_property_schema(snapshot.node_properties, label=label)
+
+    def prepare_node_property_scan(
+        self, *, snapshot: SnapshotManifest, label: str
+    ) -> tuple[pa.Schema, NodePropertyScan | None]:
+        return self._graph_store.prepare_node_property_scan(snapshot.node_properties, label=label)
 
     def load_edge_property_table(
         self,
@@ -1366,12 +1385,23 @@ class GraphTransactionUseCase:
     def ensure_writable(self) -> None:
         self._graph_service.ensure_writable()
 
-    def adjacency_for_state(self, state: GraphState | GraphTabularState) -> GraphAdjacency | None:
+    def adjacency_for_state(
+        self, state: GraphState | GraphTabularState, *, prepared_only: bool = False
+    ) -> GraphAdjacency | None:
         """Share published positions only for the exact base table; isolate overlays."""
         if self._closed:
             raise RuntimeError("Transaction is closed")
         if state.edge_table is self._base_state.edge_table:
-            return self._graph_service.adjacency_for_state(state)
+            return self._graph_service.adjacency_for_state(state, prepared_only=prepared_only)
+        if prepared_only:
+            index = self._adjacency_index
+            return (
+                index
+                if state.edge_table is self._adjacency_table
+                and index is not None
+                and index.build_count
+                else None
+            )
         if state.edge_table is not self._adjacency_table:
             self._adjacency_table = state.edge_table
             size = GraphAdjacency.reservation(

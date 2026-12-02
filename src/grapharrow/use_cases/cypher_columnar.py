@@ -128,7 +128,17 @@ def plan_branch(branch: ReadBranch) -> ScanPlan:
             residual.append(stage)
             continue
         try:
-            if stage.distinct or any(has_aggregate(e) for _, e in stage.items):
+            if any(has_aggregate(e) for _, e in stage.items):
+                raise UnsupportedColumnar
+            if stage.distinct and (
+                len(stage.items) != 1
+                or not stage.ordering
+                or stage.predicate is not None
+                or any(
+                    expression != Expression("variable", stage.items[0][0])
+                    for expression, _ in stage.ordering
+                )
+            ):
                 raise UnsupportedColumnar
             stage_fields: set[str] = set()
             projected_entities = set()
@@ -141,6 +151,8 @@ def plan_branch(branch: ReadBranch) -> ScanPlan:
                 stage_fields.update(dependencies(expression, entities | projected_entities))
             if stage.predicate is not None:
                 stage_fields.update(dependencies(stage.predicate, entities | projected_entities))
+            if stage.distinct and projected_entities:
+                raise UnsupportedColumnar
         except UnsupportedColumnar:
             if entities:
                 raise
@@ -1051,6 +1063,7 @@ class ColumnarReadRuntime:
         first = plan.projections[0]
         if (
             limit_optimizations_enabled()
+            and not first.distinct
             and first.limit is not None
             and not first.ordering
             and all(safe_to_defer(expression) for _, expression in first.items)
@@ -1088,7 +1101,12 @@ class ColumnarReadRuntime:
             table = pa.concat_tables(selected) if selected else empty_scan.table
             return Batch(table, empty_scan.scope), True, ()
         late_fields: tuple[str, ...] = ()
-        if limit_optimizations_enabled() and first.ordering and first.limit is not None:
+        if (
+            limit_optimizations_enabled()
+            and not first.distinct
+            and first.ordering
+            and first.limit is not None
+        ):
             bound = window_value(first.skip, 0, self.runtime.evaluator) + window_value(
                 first.limit, 0, self.runtime.evaluator
             )
@@ -1165,6 +1183,7 @@ class ColumnarReadRuntime:
         for name, expression in stage.items:
             if (
                 enabled
+                and not stage.distinct
                 and stage.limit is not None
                 and name not in needed
                 and safe_to_defer(expression)
@@ -1172,6 +1191,15 @@ class ColumnarReadRuntime:
                 deferred.append((name, expression))
             else:
                 append(name, evaluate(expression, batch))
+
+        if stage.distinct:
+            column = next(iter(output.values()))
+            assert isinstance(column, str)
+            values = table[column]
+            if pa.types.is_floating(values.type) and pc.any(pc.equal(values, 0)).as_py():
+                # The row executor preserves the first representation of signed zero.
+                raise UnsupportedColumnar
+            table = pa.table({column: pc.unique(values)})
 
         skip = window_value(stage.skip, 0, self.runtime.evaluator)
         limit = window_value(stage.limit, table.num_rows, self.runtime.evaluator)

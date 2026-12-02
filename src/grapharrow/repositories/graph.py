@@ -324,6 +324,10 @@ class GraphRepository:
             schema=EDGE_TOPOLOGY_SCHEMA if topology_only else EDGE_SCHEMA,
         )
 
+    @staticmethod
+    def edge_cache_files(files: tuple[DatasetFile, ...]) -> tuple[DatasetFile, ...]:
+        return files
+
     def load_edge_property_payloads(
         self, files: tuple[DatasetFile, ...], edge_ids: set[int]
     ) -> pa.Table:
@@ -557,6 +561,11 @@ class GraphRepository:
                 for item in self.node_property_files(files, label=label)
             ]
         )
+
+    def prepare_node_property_scan(
+        self, files: tuple[DatasetFile, ...], *, label: str
+    ) -> tuple[pa.Schema, None]:
+        return self.load_node_property_schema(files, label=label), None
 
     def load_edge_property_table(
         self,
