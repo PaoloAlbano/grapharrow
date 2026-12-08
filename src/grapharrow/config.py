@@ -59,7 +59,11 @@ class GraphArrowSettings(BaseSettings):
     ana_max_total_bytes: int = Field(default=512 * 1024 * 1024, gt=0)
     ana_persistent_schema_cache_enabled: bool = Field(default=True)
     ana_edge_schema_cache_max_bytes: int = Field(default=1024 * 1024, ge=0)
-    ana_node_lookup_cache_max_bytes: int = Field(default=16 * 1024 * 1024, ge=0)
+    ana_node_lookup_cache_max_bytes: int = Field(
+        default=16 * 1024 * 1024,
+        ge=0,
+        description="Retained ANA node lookup budget between workflows. Zero keeps active sharing.",
+    )
     ana_native_lazy_edges_enabled: bool = Field(
         default=False,
         description="Defer Native ANA edge reads and scan adjacency for selective expand.",

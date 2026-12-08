@@ -9,6 +9,7 @@ import os
 import re
 from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
@@ -1324,6 +1325,11 @@ class CypherQueryUseCase:
         state: GraphTabularState | None = None,
     ) -> pa.Table | QueryResult:
         """Execute this query shape and return the result needed by the caller."""
+        from grapharrow.use_cases.cypher_entity_projection import try_entity_projection
+
+        deferred = try_entity_projection(self, query, state)
+        if deferred is not None:
+            return deferred
         endpoint_range_result = self._try_execute_distinct_endpoint_range_match(query, state=state)
         if endpoint_range_result is not None:
             return endpoint_range_result
@@ -1405,10 +1411,10 @@ class CypherQueryUseCase:
     def _try_execute_grouped_traversal_aggregate(
         self, plan: AggregateCountPlan, query: CompiledMatchQuery
     ) -> QueryResult | None:
-        from grapharrow.use_cases.cypher_traversal_aggregate import try_group_two_hop_path
+        from grapharrow.use_cases.cypher_traversal_aggregate import try_group_weighted_path
 
         with self._graph_service.borrow_tabular_state() as state:
-            grouped = try_group_two_hop_path(
+            grouped = try_group_weighted_path(
                 plan,
                 state,
                 adjacency_loader=self._adjacency_loader_for_state(state),
@@ -1480,10 +1486,10 @@ class CypherQueryUseCase:
             result = None
             if isinstance(plan.root.input, ExpandPlan):
                 from grapharrow.use_cases.cypher_traversal_aggregate import (
-                    try_aggregate_two_hop_path,
+                    try_aggregate_weighted_path,
                 )
 
-                result = try_aggregate_two_hop_path(
+                result = try_aggregate_weighted_path(
                     plan.root,
                     state,
                     adjacency_loader=adjacency_loader,
@@ -2039,9 +2045,18 @@ class CypherQueryUseCase:
         )
 
     def _execute_match_optional(
-        self, query: CompiledMatchOptionalQuery, *, state: GraphTabularState | None = None
+        self,
+        query: CompiledMatchOptionalQuery,
+        *,
+        state: GraphTabularState | None = None,
+        bounded_optional: PathPattern | None = None,
     ) -> QueryResult:
         """Execute this query shape and return the result needed by the caller."""
+        from grapharrow.use_cases.cypher_entity_projection import try_entity_projection
+
+        deferred = try_entity_projection(self, query, state)
+        if deferred is not None:
+            return deferred
         logical_plan = (
             _build_match_optional_logical_plan(query) if _cypher_planner_enabled() else None
         )
@@ -2096,6 +2111,12 @@ class CypherQueryUseCase:
             node_property_loader=node_property_loader,
             edge_property_loader=edge_property_loader,
         )
+        correlated_path = None
+        if bounded_optional is not None:
+            limited_rows = self._limit_optional_distinct_inputs(matched_rows, query)
+            if limited_rows is not matched_rows:
+                matched_rows = limited_rows
+                correlated_path = bounded_optional
         result_rows = _optional_match_patterns_from_input_table(
             matched_rows,
             state.node_table,
@@ -2107,6 +2128,7 @@ class CypherQueryUseCase:
             adjacency_by_source_loader=adjacency_loader,
             node_property_loader=node_property_loader,
             edge_property_loader=edge_property_loader,
+            correlated_path=correlated_path,
         )
         return self._finalize_table_query_result(
             query.return_items,
@@ -2116,6 +2138,38 @@ class CypherQueryUseCase:
             skip=query.skip,
             limit=query.limit,
         )
+
+    def _limit_optional_distinct_inputs(
+        self, rows: pa.Table, query: CompiledMatchOptionalQuery
+    ) -> pa.Table:
+        assert query.order_by and query.limit is not None
+        if not limit_optimizations_enabled() or not _cypher_planner_enabled():
+            return rows
+        bound = (query.skip or 0) + query.limit
+        if bound == 0 or bound >= rows.num_rows // 2:
+            return rows
+        leading = query.order_by[0]
+        column = _binding_column_name(leading.variable, leading.field)
+        if column not in rows.column_names:
+            return rows
+        values = rows[column]
+        if not (
+            pa.types.is_integer(values.type)
+            or pa.types.is_boolean(values.type)
+            or pa.types.is_string(values.type)
+            and not _has_encoded_values(values)
+        ):
+            return rows
+
+        # OPTIONAL MATCH emits at least one row per input. Each distinct leading key
+        # therefore contributes a distinct result ahead of any later key. Retain the
+        # entire last key so that the remaining ORDER BY keys can break ties.
+        keys = pc.unique(values)
+        if len(keys) <= bound:
+            return rows
+        ordered = self._apply_order_by(pa.table({column: keys}), (leading,), limit=bound)
+        selected = rows.filter(pc.is_in(values, value_set=ordered[column]))
+        return selected if selected.num_rows <= rows.num_rows // 2 else rows
 
     def _execute_match_create(self, query: CompiledMatchCreateQuery) -> QueryResult:
         """Execute this query shape and return the result needed by the caller."""
@@ -2500,8 +2554,9 @@ class CypherQueryUseCase:
         self, query: CompiledMatchWithQuery, *, state: GraphTabularState | None = None
     ) -> QueryResult:
         """Execute this query shape and return the result needed by the caller."""
+        scan_query = _fuse_with_collect_sizes(query)
         logical_plan = (
-            _build_match_with_logical_plan(query)
+            _build_match_with_logical_plan(scan_query)
             if _cypher_planner_enabled() and not _match_with_query_has_exists_pattern(query)
             else None
         )
@@ -2521,7 +2576,7 @@ class CypherQueryUseCase:
                     return cast(QueryResult, planned.query_result)
                 assert planned.table is not None
                 return self._finalize_table_query_result(
-                    query.return_items,
+                    scan_query.return_items,
                     planned.table,
                     distinct=False if planned.planned_distinct else query.return_distinct,
                     order_by=None if planned.planned_order_window else query.return_order_by,
@@ -6533,6 +6588,7 @@ def _match_fixed_path_from_input_table(
     node_property_loader: PropertyTableLoader | None = None,
     edge_property_loader: PropertyTableLoader | None = None,
     where_pushdown_predicate: WherePredicate | None = None,
+    preserve_empty_bindings: bool = False,
 ) -> pa.Table:
     """Extend existing bindings with one fixed-hop path pattern."""
 
@@ -6574,7 +6630,7 @@ def _match_fixed_path_from_input_table(
             step, edge_requested_fields
         ) or _has_relationship_type_alternatives(step):
             matched = _apply_edge_pattern_filter(matched, edge_prefix, step)
-        if matched.num_rows == 0:
+        if matched.num_rows == 0 and not preserve_empty_bindings:
             return matched
 
         target_id_column = _binding_column_name(step.node.variable, _NODE_ID_FIELD)
@@ -6688,12 +6744,15 @@ def _optional_match_patterns_from_input_table(
     adjacency_by_source_loader: Callable[[str], pa.Table] | None = None,
     node_property_loader: PropertyTableLoader | None = None,
     edge_property_loader: PropertyTableLoader | None = None,
+    correlated_path: PathPattern | None = None,
 ) -> pa.Table:
     """Produce optional-match rows while preserving left-side bindings when needed."""
     if input_table.num_rows == 0:
         return _with_missing_optional_columns(input_table, _pattern_null_columns(patterns))
 
-    if _can_use_optional_direct_path(patterns, input_table, where_predicate):
+    if correlated_path is None and _can_use_optional_direct_path(
+        patterns, input_table, where_predicate
+    ):
         return _optional_match_single_path_from_input_table(
             input_table,
             nodes,
@@ -6712,17 +6771,31 @@ def _optional_match_patterns_from_input_table(
     input_table = _append_row_index_column(input_table, row_id)
     for variable in _node_variables_in_patterns(patterns):
         input_table = _ensure_join_id_column(input_table, variable)
-    matched = _match_patterns_from_input_table(
-        input_table,
-        nodes,
-        edges,
-        patterns,
-        tabular,
-        required_fields=required_fields,
-        adjacency_by_source_loader=adjacency_by_source_loader,
-        node_property_loader=node_property_loader,
-        edge_property_loader=edge_property_loader,
-    )
+    if correlated_path is not None:
+        matched = _match_fixed_path_from_input_table(
+            input_table,
+            nodes,
+            edges,
+            correlated_path,
+            tabular,
+            required_fields=required_fields,
+            adjacency_by_source_loader=adjacency_by_source_loader,
+            node_property_loader=node_property_loader,
+            edge_property_loader=edge_property_loader,
+            preserve_empty_bindings=True,
+        )
+    else:
+        matched = _match_patterns_from_input_table(
+            input_table,
+            nodes,
+            edges,
+            patterns,
+            tabular,
+            required_fields=required_fields,
+            adjacency_by_source_loader=adjacency_by_source_loader,
+            node_property_loader=node_property_loader,
+            edge_property_loader=edge_property_loader,
+        )
     matched = _apply_where_predicate_table(
         matched,
         where_predicate,
@@ -7930,6 +8003,8 @@ def _build_query_result(
 def _build_query_result_from_table(
     return_items: tuple[ReturnItem, ...],
     bindings: pa.Table,
+    *,
+    entities: Mapping[str, list[Any]] | None = None,
 ) -> QueryResult:
     # Result shaping happens after Arrow evaluation: the executor keeps internal
     # binding columns columnar for joins/filters, then projects public node maps
@@ -7945,7 +8020,11 @@ def _build_query_result_from_table(
                 ).to_pylist()
             ]
         elif item.field is None:
-            values = _project_bound_entity_values_from_table(bindings, item.variable)
+            values = (
+                [deepcopy(value) for value in entities[item.variable]]
+                if entities is not None
+                else _project_bound_entity_values_from_table(bindings, item.variable)
+            )
         else:
             values = _project_bound_field_values_from_table(bindings, item.variable, item.field)
         projected_values.append((item.expression, values))
@@ -8608,9 +8687,11 @@ def _build_match_logical_plan(query: CompiledMatchQuery) -> MatchLogicalPlan | N
     if _contains_aggregates(query.return_items):
         grouping = _grouping_items_for_aggregate_return(query.return_items)
         if grouping:
-            from grapharrow.use_cases.cypher_traversal_aggregate import supports_two_hop_grouping
+            from grapharrow.use_cases.cypher_traversal_aggregate import (
+                supports_weighted_path_grouping,
+            )
 
-            if query.distinct or not supports_two_hop_grouping(root, grouping):
+            if query.distinct or not supports_weighted_path_grouping(root, grouping):
                 return None
         elif (
             query.distinct
@@ -8653,6 +8734,54 @@ def _build_match_logical_plan(query: CompiledMatchQuery) -> MatchLogicalPlan | N
         root=root,
         planned_order_window=planned_order_window,
         planned_distinct=query.distinct,
+    )
+
+
+def _fuse_with_collect_sizes(query: CompiledMatchWithQuery) -> CompiledMatchWithQuery:
+    """Count non-null values when a collected property is consumed only by size()."""
+    if query.with_distinct or query.with_where_predicate is not None or query.with_order_by:
+        return query
+    sizes: dict[int, str] = {}
+    other_uses = set()
+    for index, item in enumerate(query.return_items):
+        expression = item.scalar_expression
+        if expression is None:
+            other_uses.add(item.variable)
+        elif (
+            isinstance(expression, FunctionExpression)
+            and expression.name == "size"
+            and isinstance(expression.argument, FieldExpression)
+            and expression.argument.field == "value"
+        ):
+            sizes[index] = expression.argument.variable
+        else:
+            return query
+    other_uses.update(item.variable for item in query.return_order_by or ())
+    candidates = set(sizes.values()) - other_uses
+    fused = {
+        item.expression
+        for item in query.with_aggregate_items
+        if item.expression in candidates
+        and item.aggregate == "collect"
+        and item.field is not None
+        and not item.aggregate_distinct
+        and item.aggregate_transform is None
+        and item.scalar_expression is None
+    }
+    if not fused:
+        return query
+    return replace(
+        query,
+        with_aggregate_items=tuple(
+            replace(item, aggregate="count") if item.expression in fused else item
+            for item in query.with_aggregate_items
+        ),
+        return_items=tuple(
+            replace(item, variable=sizes[index], field="value", scalar_expression=None)
+            if sizes.get(index) in fused
+            else item
+            for index, item in enumerate(query.return_items)
+        ),
     )
 
 

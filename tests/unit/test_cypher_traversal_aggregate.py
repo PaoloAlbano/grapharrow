@@ -20,6 +20,68 @@ NODES = (
     ),
     NodeRecord(97, ("Node", "Finish"), {}),
 )
+
+
+@pytest.mark.parametrize("backend", ["native", "delta"])
+def test_weighted_three_hop_aggregates_with_disjoint_types(
+    tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if backend == "delta":
+        pytest.importorskip("deltalake")
+    app = build_application(tmp_path / "db", settings=GraphArrowSettings(storage_backend=backend))
+    execute = app.use_cases.cypher.execute
+    execute(
+        "CREATE (a:Start), (b:Middle), (c:Next), (d:End {amount:7, bucket:'x'}), "
+        "(e:End {bucket:'y'}), (a)-[:R]->(b), (a)-[:R]->(b), "
+        "(b)-[:S]->(c), (b)-[:S]->(c), (c)-[:T]->(d), (c)-[:T]->(d), (c)-[:T]->(e)"
+    )
+    path = "MATCH (:Start)-[:R]->(:Middle)-[:S]->(:Next)-[:T]->(d:End) "
+    plain = path + "RETURN count(*) AS paths, count(d.amount) AS present, sum(d.amount) AS total"
+    grouped = (
+        path
+        + "RETURN d.bucket AS bucket, count(*) AS paths, sum(d.amount) AS total ORDER BY bucket"
+    )
+    with monkeypatch.context() as patch:
+
+        def reject_join(*args: object, **kwargs: object) -> None:
+            pytest.fail("The weighted plan must not materialize three-hop bindings.")
+
+        patch.setattr(app.use_cases.cypher._tabular, "inner_join", reject_join)
+        assert execute(plain).rows == ({"paths": 12, "present": 8, "total": 56},)
+        assert execute(grouped).rows == (
+            {"bucket": "x", "paths": 8, "total": 56},
+            {"bucket": "y", "paths": 4, "total": None},
+        )
+
+
+def test_collect_size_fuses_only_when_no_result_needs_the_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    execute = build_application(tmp_path / "db").use_cases.cypher.execute
+    execute(
+        "CREATE (a:Person {name:'a'}), (b:Person {rank:3}), (c:Person), "
+        "(a)-[:LINK]->(b), (a)-[:LINK]->(b), (a)-[:LINK]->(c)"
+    )
+    start = "MATCH (a:Person)-[:LINK]->(b:Person) WITH a.name AS person, collect(b.rank) AS ranks "
+    original = core._build_aggregate_table_from_table
+    selected = []
+
+    def observe(grouping, items, bindings):
+        selected.extend(item.aggregate for item in items)
+        return original(grouping, items, bindings)
+
+    monkeypatch.setattr(core, "_build_aggregate_table_from_table", observe)
+    assert execute(start + "RETURN person, size(ranks) AS total ORDER BY person").rows == (
+        {"person": "a", "total": 2},
+    )
+    assert selected == ["count"]
+    selected.clear()
+    assert execute(start + "RETURN person, ranks, size(ranks) AS total ORDER BY person").rows == (
+        {"person": "a", "ranks": [3, 3], "total": 2},
+    )
+    assert selected == ["collect"]
+
+
 EDGES = (
     EdgeRecord(1, "LINK", 3, 9, {}),
     EdgeRecord(4, "LINK", 3, 9, {}),
@@ -62,7 +124,7 @@ def test_two_hop_aggregates_reduce_path_rows_without_changing_multiplicity(
 
         patch.setattr(app.use_cases.cypher._tabular, "inner_join", reject_materialized_join)
         assert [run(query) for query in queries] == actual
-    monkeypatch.setattr(traversal, "try_aggregate_two_hop_path", lambda *args, **kwargs: None)
+    monkeypatch.setattr(traversal, "try_aggregate_weighted_path", lambda *args, **kwargs: None)
     assert [run(query) for query in queries] == actual
     assert actual[0].rows == ({"paths": 8, "nodes": 8, "values": 6, "score": -2, "missing": 0},)
     assert actual[-1].rows == ({"paths": 0, "nodes": 0, "values": 0, "score": None, "missing": 0},)
@@ -112,7 +174,7 @@ def test_grouped_two_hop_aggregates_preserve_nulls_and_apply_the_result_window(
         {"bucket": None, "active": None, "paths": 2},
     )
 
-    monkeypatch.setattr(traversal, "try_group_two_hop_path", lambda *args, **kwargs: None)
+    monkeypatch.setattr(traversal, "try_group_weighted_path", lambda *args, **kwargs: None)
     assert [run(query).rows for query in queries] == actual
 
 
@@ -136,7 +198,7 @@ def test_grouped_two_hop_aggregates_preserve_unsupported_key_and_value_types(
     with monkeypatch.context() as patch:
         patch.setattr(traversal, "_oriented_edges", reject_weighted_expansion)
         actual = [run(query) for query in queries]
-    monkeypatch.setattr(traversal, "try_group_two_hop_path", lambda *args, **kwargs: None)
+    monkeypatch.setattr(traversal, "try_group_weighted_path", lambda *args, **kwargs: None)
     assert [run(query) for query in queries] == actual
 
 
@@ -242,7 +304,7 @@ def test_two_hop_distinct_counts_reduce_reached_nodes_without_joining_paths(
         ({"scores": 0},),
         ({"scores": 0},),
     ]
-    monkeypatch.setattr(traversal, "try_aggregate_two_hop_path", lambda *args, **kwargs: None)
+    monkeypatch.setattr(traversal, "try_aggregate_weighted_path", lambda *args, **kwargs: None)
     assert [executor.execute(query).rows for query in queries] == actual
 
 
@@ -295,8 +357,8 @@ def test_two_hop_aggregates_apply_node_filters_before_counting_paths(
         ({"paths": 2},),
         ({"paths": 8},),
     ]
-    monkeypatch.setattr(traversal, "try_group_two_hop_path", lambda *args, **kwargs: None)
-    monkeypatch.setattr(traversal, "try_aggregate_two_hop_path", lambda *args, **kwargs: None)
+    monkeypatch.setattr(traversal, "try_group_weighted_path", lambda *args, **kwargs: None)
+    monkeypatch.setattr(traversal, "try_aggregate_weighted_path", lambda *args, **kwargs: None)
     assert [cypher.execute(query).rows for query in queries] == actual
 
 

@@ -73,7 +73,7 @@ ANA also retains one recent schema and reuses relationship statistics for
 unchanged edge ranges within its schema cache budget. Unchanged node files
 can share node tables, label projections, observed node properties, and node
 lookups across Delta snapshots. `GRAPHARROW_ANA_NODE_LOOKUP_CACHE_MAX_BYTES`
-bounds the most recent Delta node lookup retained between sessions. It
+bounds the most recent node lookup retained between sessions on either backend. It
 defaults to 16 MiB. Set it to `0` to retain lookups only while sessions use them.
 
 A general mutation publishes only against its captured base version. For

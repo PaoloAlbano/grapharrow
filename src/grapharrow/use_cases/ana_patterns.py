@@ -118,7 +118,7 @@ def traversal_targets(
     scan: TraversalScan,
     node_ids: list[int],
     columns: tuple[str, ...],
-    allowed: set[int],
+    allowed: range | set[int],
     *,
     prefiltered: bool = False,
 ) -> set[int]:
@@ -126,9 +126,16 @@ def traversal_targets(
     edges = scan.edges
     if not node_ids or not allowed:
         return set()
+
+    def filter_targets(values: pa.Array | pa.ChunkedArray) -> set[int]:
+        unique = pc.unique(values).to_pylist()
+        if isinstance(allowed, set):
+            return set(unique) & allowed
+        return {node_id for node_id in unique if node_id in allowed}
+
     if prefiltered and len(columns) == 1:
         target = "dst_id" if columns[0] == "src_id" else "src_id"
-        return set(pc.unique(edges[target]).to_pylist()) & allowed
+        return filter_targets(edges[target])
     targets: set[int] = set()
     keys = pa.array(list(set(node_ids)), type=pa.int64())
     for column in columns:
@@ -136,7 +143,7 @@ def traversal_targets(
         mask = pc.is_in(edges[column], keys)
         if scan.relationship_mask is not None:
             mask = pc.and_(mask, scan.relationship_mask)
-        targets.update(set(pc.unique(pc.filter(values, mask)).to_pylist()) & allowed)
+        targets.update(filter_targets(pc.filter(values, mask)))
     return targets
 
 
@@ -275,7 +282,8 @@ def iter_extend_rows(
     source_column, target_column = (
         ("src_id", "dst_id") if direction == "out" else ("dst_id", "src_id")
     )
-    target_ids = set(backend._label_ids.get(target_label, []))
+    label_nodes = backend._label_ids.get(target_label, ())
+    target_ids = label_nodes if isinstance(label_nodes, range) else set(label_nodes)
     keep_target = required_bindings is None or target in required_bindings
 
     def matching_edges(

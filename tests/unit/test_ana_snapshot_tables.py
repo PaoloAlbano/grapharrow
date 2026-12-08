@@ -17,9 +17,11 @@ from grapharrow.use_cases.ana_resources import AnaQuotaExceeded, AnaResourceBudg
 from tests.ana_support import fetch, load_grapharrow
 
 
+@pytest.mark.parametrize("retained_budget", [0, 16 * 1024 * 1024])
 def test_concurrent_ana_workflows_share_canonical_and_label_tables(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retained_budget: int
 ) -> None:
+    monkeypatch.setenv("GRAPHARROW_ANA_NODE_LOOKUP_CACHE_MAX_BYTES", str(retained_budget))
     app = load_grapharrow(tmp_path / "shared-tables")
     store = app.repositories.graph
     nodes, edges, properties = (
@@ -87,7 +89,7 @@ def test_concurrent_ana_workflows_share_canonical_and_label_tables(
         assert all(entry.readers == 3 for entry in graph.snapshot_tables._entries.values())
         assert fetch(workflows[1], "count_nodes", {"label": "Person"})["rows"] == [[6]]
     assert all(entry.readers == 0 for entry in graph.snapshot_tables._entries.values())
-    assert not app._ana_node_lookups._entries
+    assert len(app._ana_node_lookups._entries) == int(bool(retained_budget))
 
 
 def test_ana_projection_reuse_tracks_immutable_files_across_publication(tmp_path: Path) -> None:

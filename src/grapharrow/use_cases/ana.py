@@ -313,7 +313,7 @@ class GraphArrowAgentBackend(AnaRuntime):
         return tuple(pc.unique(self._edges_with_properties()["rel_type"]).to_pylist())
 
     @property
-    def _label_ids(self) -> Mapping[str, tuple[int, ...]]:
+    def _label_ids(self) -> Mapping[str, Sequence[int]]:
         assert self._node_lookup is not None
         return self._node_lookup.label_ids
 
@@ -519,7 +519,8 @@ class GraphArrowAgentBackend(AnaRuntime):
             args=args,
             alternatives=["use a selective node_search"],
         )
-        targets = set(self._label_ids.get(label, ()))
+        label_nodes = self._label_ids.get(label, ())
+        targets = label_nodes if isinstance(label_nodes, range) else set(label_nodes)
         output = []
         inputs = [row for row in handle.rows if source in row]
         node_ids = [ana_patterns.source_node_id(row[source], self._owner) for row in inputs]

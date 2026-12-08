@@ -1,4 +1,4 @@
-"""Reduce directed two-hop aggregates without materializing path bindings."""
+"""Reduce directed traversal aggregates without materializing path bindings."""
 
 from __future__ import annotations
 
@@ -19,12 +19,29 @@ from grapharrow.use_cases.cypher_plan import (
 from grapharrow.use_cases.graph import GraphTabularState, QueryResult
 
 
-def supports_two_hop_grouping(plan: LogicalPlan, grouping: tuple[core.WithItem, ...]) -> bool:
+def _weighted_steps(plan: LogicalPlan) -> tuple[NodeScanPlan, tuple[ExpandPlan, ...]] | None:
+    if not isinstance(plan, ExpandPlan) or not isinstance(previous := plan.input, ExpandPlan):
+        return None
+    if isinstance(previous.input, NodeScanPlan):
+        return previous.input, (previous, plan)
+    if not isinstance(first := previous.input, ExpandPlan) or not isinstance(
+        first.input, NodeScanPlan
+    ):
+        return None
+    steps = (first, previous, plan)
+    # When each hop has a disjoint type, no count needs to remember edge identities.
+    if any(step.rel_type is None or len(step.rel_type_alternatives) > 1 for step in steps):
+        return None
+    if len({step.rel_type for step in steps}) != len(steps):
+        return None
+    return first.input, steps
+
+
+def supports_weighted_path_grouping(plan: LogicalPlan, grouping: tuple[core.WithItem, ...]) -> bool:
     """Support grouping by direct properties of the terminal node."""
     return (
         isinstance(plan, ExpandPlan)
-        and isinstance(plan.input, ExpandPlan)
-        and isinstance(plan.input.input, NodeScanPlan)
+        and _weighted_steps(plan) is not None
         and all(
             item.source_variable == plan.end_variable
             and item.source_field is not None
@@ -35,7 +52,7 @@ def supports_two_hop_grouping(plan: LogicalPlan, grouping: tuple[core.WithItem, 
     )
 
 
-def try_aggregate_two_hop_path(
+def try_aggregate_weighted_path(
     plan: AggregateCountPlan,
     state: GraphTabularState,
     *,
@@ -67,7 +84,7 @@ def try_aggregate_two_hop_path(
     return QueryResult(tuple(item.expression for item in items), (result,))
 
 
-def try_group_two_hop_path(
+def try_group_weighted_path(
     plan: AggregateCountPlan,
     state: GraphTabularState,
     *,
@@ -128,14 +145,13 @@ def _weighted_terminal_rows(
     ]
     | None
 ):
-    """Count legal prefixes per middle node and use them as terminal weights."""
-    second = plan.input
-    if not isinstance(second, ExpandPlan) or not isinstance(first := second.input, ExpandPlan):
+    """Keep path counts per reached node instead of materializing prefixes."""
+    traversal = _weighted_steps(plan.input)
+    if traversal is None:
         return None
-    start = first.input
-    if not isinstance(start, NodeScanPlan) or any(
-        hop.edge_properties or hop.edge_pushdown_predicate is not None for hop in (first, second)
-    ):
+    start, steps = traversal
+    first, *middle, last = steps
+    if any(hop.edge_properties or hop.edge_pushdown_predicate is not None for hop in steps):
         return None
     items = cast(tuple[core.ReturnItem, ...], plan.return_items)
     if any(
@@ -147,7 +163,7 @@ def _weighted_terminal_rows(
             and (item.field == "keys" or core._decode_function_field(item.field) is not None)
         )
         or item.aggregate not in {"count", "sum"}
-        or (not item.count_all and item.variable != second.end_variable)
+        or (not item.count_all and item.variable != last.end_variable)
         or (
             item.aggregate_distinct
             and (
@@ -162,12 +178,12 @@ def _weighted_terminal_rows(
         return None
 
     start_pattern = core.NodePattern(start.variable, start.labels, start.properties)
-    first_step, second_step = core._expand_plan_step(first), core._expand_plan_step(second)
+    first_step, last_step = core._expand_plan_step(first), core._expand_plan_step(last)
     end = _filtered_nodes(
         state.node_table,
-        second_step.node,
-        second.end_requested_fields,
-        second.end_pushdown_predicate,
+        last_step.node,
+        last.end_requested_fields,
+        last.end_pushdown_predicate,
         node_property_loader,
     )
     if end is None:
@@ -219,7 +235,7 @@ def _weighted_terminal_rows(
         return None
     start_ids = start_rows[core._binding_column_name(start.variable, core._NODE_ID_FIELD)]
     middle_ids = middle_rows[core._binding_column_name(first.end_variable, core._NODE_ID_FIELD)]
-    end_ids = end[core._binding_column_name(second.end_variable, core._NODE_ID_FIELD)]
+    end_ids = end[core._binding_column_name(last.end_variable, core._NODE_ID_FIELD)]
     del start_rows, middle_rows, end
     prefixes = _oriented_edges(state, first_step, first, adjacency_loader, start_ids)
     prefixes = prefixes.filter(
@@ -230,14 +246,43 @@ def _weighted_terminal_rows(
     )
     prefix_counts = pc.value_counts(prefixes["end"])
     reached = prefix_counts.field("values")
-    terminal = _oriented_edges(state, second_step, second, adjacency_loader, reached)
+    counts = prefix_counts.field("counts")
+    if middle:
+        hop = middle[0]
+        step = core._expand_plan_step(hop)
+        next_rows = _filtered_nodes(
+            state.node_table,
+            step.node,
+            hop.end_requested_fields,
+            hop.end_pushdown_predicate,
+            node_property_loader,
+        )
+        if next_rows is None:
+            return None
+        allowed = next_rows[core._binding_column_name(hop.end_variable, core._NODE_ID_FIELD)]
+        edges = _oriented_edges(state, step, hop, adjacency_loader, reached)
+        prefix_index = pc.index_in(edges["start"], value_set=reached)
+        keep = pc.and_(pc.is_valid(prefix_index), pc.is_in(edges["end"], value_set=allowed))
+        groups = (
+            pa.table(
+                {
+                    "node": pc.filter(edges["end"], keep),
+                    "weight": pc.take(counts, pc.filter(prefix_index, keep)),
+                }
+            )
+            .group_by("node", use_threads=False)
+            .aggregate([("weight", "sum")])
+        )
+        reached, counts = groups["node"], groups["weight_sum"]
+    terminal = _oriented_edges(state, last_step, last, adjacency_loader, reached)
     prefix_index = pc.index_in(terminal["start"], value_set=reached)
-    weights = pc.fill_null(pc.take(prefix_counts.field("counts"), prefix_index), 0)
-    reused = pc.is_in(terminal["edge_id"], value_set=prefixes["edge_id"])
-    if first.direction == second.direction:
-        # In the same direction an edge joins to itself only at a self-loop.
-        reused = pc.and_(reused, pc.equal(terminal["start"], terminal["end"]))
-    weights = pc.subtract(weights, pc.cast(reused, pa.int64()))
+    weights = pc.fill_null(pc.take(counts, prefix_index), 0)
+    if not middle:
+        reused = pc.is_in(terminal["edge_id"], value_set=prefixes["edge_id"])
+        if first.direction == last.direction:
+            # In the same direction an edge joins to itself only at a self-loop.
+            reused = pc.and_(reused, pc.equal(terminal["start"], terminal["end"]))
+        weights = pc.subtract(weights, pc.cast(reused, pa.int64()))
     end_index = pc.index_in(terminal["end"], value_set=end_ids)
     live = pc.and_(pc.greater(weights, 0), pc.is_valid(end_index))
     weights = pc.filter(weights, live)
