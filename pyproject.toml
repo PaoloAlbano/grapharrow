@@ -80,6 +80,8 @@ include = [
   "/scripts/benchmark_ana_traversals.py",
   "/scripts/benchmark_shared_adjacency.py",
   "/scripts/benchmark_ana_seed_discovery.py",
+  "/scripts/benchmark_native_adjacency.py",
+  "/scripts/native_adjacency_prototype.py",
 ]
 
 [tool.pytest.ini_options]
