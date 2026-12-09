@@ -1,4 +1,4 @@
-"""Experimental layouts wired into Native only by the benchmark and its tests."""
+"""Segmented Parquet adjacency wired into Native for benchmarks and tests."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from grapharrow.repositories.graph import (
     _files_covering_keys,
 )
 
-Layout = Literal["current", "segmented-parquet", "csr"]
+Layout = Literal["current", "segmented-parquet"]
 _TOPOLOGY_COLUMNS = [*ADJACENCY_BY_SOURCE_SCHEMA.names, "rel_type"]
 _MAX_SELECTIVE_SEGMENTS = 4
 _MAX_INCREMENTAL_CHANGES = 4096
@@ -46,56 +46,26 @@ def native_adjacency_layout(
     incremental: bool = False,
 ) -> Iterator[None]:
     """Inject a repository while constructing benchmark applications."""
-    factory = GraphRepository
-    if mode != "current":
+    if mode == "current":
+        factory = GraphRepository
+    elif mode == "segmented-parquet":
         if segment_nodes <= 0:
             raise ValueError("The segment width must be positive.")
         factory = partial(
             SegmentedGraphRepository,
-            mode=mode,
             segment_nodes=segment_nodes,
             adaptive=adaptive,
             read_cache_bytes=read_cache_bytes,
             incremental=incremental,
         )
+    else:
+        raise ValueError(f"Unknown Native adjacency layout: {mode!r}")
     with patch("grapharrow.repositories.GraphRepository", factory):
         yield
 
 
-def _read_csr(
-    adapter: ParquetAdapter, path: str, column: str, keys: tuple[int, ...] | None
-) -> pa.Table:
-    groups = _read_groups(adapter, path)
-    return _expand_csr(groups, column, keys)
-
-
-def _read_groups(adapter: ParquetAdapter, path: str) -> pa.RecordBatch:
-    filesystem, location = adapter._filesystem.resolve(path)
-    with filesystem.open_input_file(location) as stream:
-        return pa.ipc.open_file(stream).get_batch(0)
-
-
-def _expand_csr(groups: pa.RecordBatch, column: str, keys: tuple[int, ...] | None) -> pa.Table:
-    if keys is not None:
-        # Probe sorted, unique owners without building a hash table over the segment.
-        owners = groups.column(0).to_numpy()
-        requested = np.asarray(keys, dtype=np.int64)
-        positions = np.searchsorted(owners, requested)
-        clipped = np.minimum(positions, len(owners) - 1)
-        matched = positions[(positions < len(owners)) & (owners[clipped] == requested)]
-        groups = groups.take(pa.array(matched))
-    lists = groups.column(1)
-    owner_ids = pc.take(groups.column(0), pc.list_parent_indices(lists))
-    entries = pc.list_flatten(lists)
-    neighbor_ids = entries.field("neighbor_id")
-    src, dst = (owner_ids, neighbor_ids) if column == "src_id" else (neighbor_ids, owner_ids)
-    return pa.Table.from_arrays(
-        [src, dst, entries.field("edge_id")], schema=ADJACENCY_BY_SOURCE_SCHEMA
-    )
-
-
 class _AdjacencyParquetAdapter(ParquetAdapter):
-    """Let Native's bounded selector consume the same rows from Arrow IPC segments."""
+    """Cache immutable adjacency segments and canonical edge IDs for selective reads."""
 
     def __init__(self, base: ParquetAdapter, cache_bytes: int) -> None:
         super().__init__(base._filesystem, filter_pushdown_enabled=base.filter_pushdown_enabled)
@@ -164,25 +134,9 @@ class _AdjacencyParquetAdapter(ParquetAdapter):
                     )
                     yield from rows.to_batches(max_chunksize=batch_size)
             return
-        if not paths or not str(paths[0]).endswith(".arrow"):
-            yield from super().iter_dataset_batches(
-                paths, columns=columns, predicates=predicates, batch_size=batch_size
-            )
-            return
-        (predicate,) = predicates
-        keys = tuple(sorted(set(predicate.value)))
-        for path in paths:
-            if not self._block_cache.max_bytes:
-                table = _read_csr(self, str(path), predicate.column, keys)
-                yield from table.select(columns).to_batches(max_chunksize=batch_size)
-                continue
-            file = DatasetFile(str(path), 0, "adjacency_by_source")
-            with self._block_cache.borrow(
-                ("edge_endpoints", (file,)),
-                lambda path=path: pa.Table.from_batches([_read_groups(self, str(path))]),
-            ) as groups:
-                table = _expand_csr(groups.to_batches()[0], predicate.column, keys)
-                yield from table.select(columns).to_batches(max_chunksize=batch_size)
+        yield from super().iter_dataset_batches(
+            paths, columns=columns, predicates=predicates, batch_size=batch_size
+        )
 
 
 class SegmentedGraphRepository(GraphRepository):
@@ -191,7 +145,6 @@ class SegmentedGraphRepository(GraphRepository):
     def __init__(
         self,
         *,
-        mode: Layout,
         segment_nodes: int,
         adaptive: bool,
         read_cache_bytes: int,
@@ -199,14 +152,13 @@ class SegmentedGraphRepository(GraphRepository):
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
-        self.mode = mode
         self.segment_nodes = segment_nodes
         self.adaptive = adaptive
         self.incremental = incremental
         self._previous_edge_table: ContextVar[pa.Table | None] = ContextVar(
             "previous_edge_table", default=None
         )
-        if mode == "csr" or read_cache_bytes:
+        if read_cache_bytes:
             self._parquet = _AdjacencyParquetAdapter(self._parquet, read_cache_bytes)
 
     def select_adjacency(
@@ -327,7 +279,6 @@ class SegmentedGraphRepository(GraphRepository):
         self, files: tuple[DatasetFile, ...], relationship_types: set[str]
     ) -> dict[tuple[str, int], DatasetFile] | None:
         blocks = {}
-        extension = ".arrow" if self.mode == "csr" else ".parquet"
         for file in files:
             path = PurePosixPath(file.path)
             kind = path.parent.name
@@ -337,7 +288,7 @@ class SegmentedGraphRepository(GraphRepository):
                 file.min_key is None
                 or file.max_key is None
                 or not path.name.startswith("segment-")
-                or path.suffix != extension
+                or path.suffix != ".parquet"
             ):
                 return None
             bucket = (file.min_key - 1) // self.segment_nodes
@@ -429,7 +380,6 @@ class SegmentedGraphRepository(GraphRepository):
         existing: dict[str, DatasetFile],
     ) -> DatasetFile:
         outgoing = column == "src_id"
-        other = "dst_id" if outgoing else "src_id"
         root = (
             self._layout.adjacency_by_source_dir if outgoing else self._layout.adjacency_by_dest_dir
         )
@@ -440,14 +390,10 @@ class SegmentedGraphRepository(GraphRepository):
         key = f"segment-{bucket:020d}-{digest.hexdigest()}"
         if key in existing:
             return existing[key]
-        suffix = filename if self.mode != "csr" else filename.removesuffix(".parquet") + ".arrow"
         directory = self._join(root, rel_type)
         self._filesystem.create_dir(directory)
-        path = self._join(directory, f"{key}-{suffix}")
-        if self.mode == "csr":
-            self._write_csr(path, segment, column, other)
-        else:
-            self._parquet.write_table(segment, path)
+        path = self._join(directory, f"{key}-{filename}")
+        self._parquet.write_table(segment, path)
         return _dataset_file_for(
             path=path,
             layout=self._layout,
@@ -457,24 +403,6 @@ class SegmentedGraphRepository(GraphRepository):
             min_key=segment[column][0].as_py(),
             max_key=segment[column][-1].as_py(),
         )
-
-    def _write_csr(self, path: str, segment: pa.Table, column: str, other: str) -> None:
-        nodes = segment[column].chunk(0)
-        values = nodes.to_numpy(zero_copy_only=True)
-        starts = np.r_[0, np.flatnonzero(values[1:] != values[:-1]) + 1]
-        entries = pa.StructArray.from_arrays(
-            [segment[other].chunk(0), segment["edge_id"].chunk(0)], ["neighbor_id", "edge_id"]
-        )
-        lists = pa.LargeListArray.from_arrays(pa.array(np.r_[starts, len(nodes)]), entries)
-        groups = pa.record_batch(
-            [pc.take(nodes, pa.array(starts)), lists], names=["node_id", "adjacency"]
-        )
-        filesystem, location = self._filesystem.resolve(path)
-        with (
-            filesystem.open_output_stream(location) as stream,
-            pa.ipc.new_file(stream, groups.schema) as writer,
-        ):
-            writer.write_batch(groups)
 
     def load_adjacency_by_source_table(
         self, files: tuple[DatasetFile, ...], *, predicates: tuple[ScanPredicate, ...] = ()
@@ -489,20 +417,14 @@ class SegmentedGraphRepository(GraphRepository):
     def _load_segments(
         self, files: tuple[DatasetFile, ...], column: str, predicates: tuple[ScanPredicate, ...]
     ) -> pa.Table:
-        keys = None
         for predicate in predicates:
             if predicate.column == column and predicate.operator == "in":
                 keys = tuple(sorted(set(predicate.value)))
                 files = tuple(_files_covering_keys(files, keys))
                 break
         paths = [self._absolute_location(f.path) for f in files]
-        if self.mode == "segmented-parquet":
-            return self._parquet.read_dataset_table(
-                paths, schema=ADJACENCY_BY_SOURCE_SCHEMA, predicates=predicates
-            )
-        return pa.concat_tables(
-            [pa.Table.from_batches([], ADJACENCY_BY_SOURCE_SCHEMA)]
-            + [_read_csr(self._parquet, path, column, keys) for path in paths]
+        return self._parquet.read_dataset_table(
+            paths, schema=ADJACENCY_BY_SOURCE_SCHEMA, predicates=predicates
         )
 
 

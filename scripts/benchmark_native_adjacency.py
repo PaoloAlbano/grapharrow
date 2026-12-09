@@ -333,7 +333,7 @@ def main() -> None:
     parser.add_argument("action", choices=("build", "read", "write"))
     parser.add_argument("--database", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--mode", choices=("current", "segmented-parquet", "csr"), required=True)
+    parser.add_argument("--mode", choices=("current", "segmented-parquet"), required=True)
     parser.add_argument("--segment-nodes", type=int, default=8192)
     parser.add_argument("--nodes", type=int, default=200_000)
     parser.add_argument("--hub", action="store_true")

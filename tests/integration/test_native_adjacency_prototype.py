@@ -1,4 +1,4 @@
-"""Verify the benchmark layouts through Native's real storage and query APIs."""
+"""Verify segmented Parquet adjacency through Native's storage and query APIs."""
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -15,7 +15,6 @@ from grapharrow.use_cases.ana import GraphArrowAgentBackend
 from grapharrow.use_cases.graph import GraphTransactionUseCase
 from scripts.benchmark_native_adjacency import ana_workflow, select_nodes
 from scripts.native_adjacency_prototype import (
-    Layout,
     SegmentedGraphRepository,
     native_adjacency_layout,
 )
@@ -36,15 +35,14 @@ def _seed(app: GraphArrowApplication) -> None:
     )
 
 
-@pytest.mark.parametrize("mode", ["segmented-parquet", "csr"])
 @pytest.mark.parametrize("incremental", [False, True])
 def test_native_experimental_adjacency_reads_and_updates(
-    tmp_path: Path, mode: Layout, incremental: bool, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, incremental: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings = GraphArrowSettings(
         _env_file=None, ana_native_lazy_edges_enabled=True, snapshot_table_cache_max_bytes=0
     )
-    with native_adjacency_layout(mode, segment_nodes=2, incremental=incremental):
+    with native_adjacency_layout("segmented-parquet", segment_nodes=2, incremental=incremental):
         app = build_application(tmp_path, settings=settings)
     _seed(app)
     graph = app.use_cases.graph
@@ -109,12 +107,11 @@ def test_native_experimental_adjacency_reads_and_updates(
     assert select_nodes(app, (5, 6)).num_rows == 0
 
 
-@pytest.mark.parametrize("mode", ["segmented-parquet", "csr"])
-def test_cached_adjacency_preserves_unsorted_canonical_edge_order(
-    tmp_path: Path, mode: Layout
-) -> None:
+def test_cached_adjacency_preserves_unsorted_canonical_edge_order(tmp_path: Path) -> None:
     settings = GraphArrowSettings(_env_file=None, ana_native_lazy_edges_enabled=True)
-    with native_adjacency_layout(mode, 2, adaptive=True, read_cache_bytes=2**20, incremental=True):
+    with native_adjacency_layout(
+        "segmented-parquet", 2, adaptive=True, read_cache_bytes=2**20, incremental=True
+    ):
         app = build_application(tmp_path, settings=settings)
     graph = app.use_cases.graph
     graph.create_nodes_bulk(table=pa.table({"serial": list(range(5))}), default_labels=("Probe",))
@@ -138,12 +135,13 @@ def test_cached_adjacency_preserves_unsorted_canonical_edge_order(
     assert ana_workflow(app, 0) == [[1], [3]]
 
 
-@pytest.mark.parametrize("mode", ["segmented-parquet", "csr"])
 def test_adaptive_adjacency_avoids_reading_dispersed_blocks(
-    tmp_path: Path, mode: Layout, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings = GraphArrowSettings(_env_file=None, ana_native_lazy_edges_enabled=True)
-    with native_adjacency_layout(mode, segment_nodes=2, adaptive=True, read_cache_bytes=2**20):
+    with native_adjacency_layout(
+        "segmented-parquet", segment_nodes=2, adaptive=True, read_cache_bytes=2**20
+    ):
         app = build_application(tmp_path, settings=settings)
     graph = app.use_cases.graph
     store = app.repositories.graph
@@ -179,13 +177,16 @@ def test_adaptive_adjacency_avoids_reading_dispersed_blocks(
     assert pinned is not None and pinned.equals(cached)
 
 
-@pytest.mark.parametrize("mode", ["segmented-parquet", "csr"])
 def test_incremental_adjacency_patches_only_touched_blocks(
-    tmp_path: Path, mode: Layout, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings = GraphArrowSettings(_env_file=None, ana_native_lazy_edges_enabled=True)
     with native_adjacency_layout(
-        mode, segment_nodes=2, adaptive=True, read_cache_bytes=2**20, incremental=True
+        "segmented-parquet",
+        segment_nodes=2,
+        adaptive=True,
+        read_cache_bytes=2**20,
+        incremental=True,
     ):
         writer = build_application(tmp_path, settings=settings)
         _seed(writer)
@@ -263,12 +264,9 @@ def test_incremental_adjacency_patches_only_touched_blocks(
         assert expand(pinned, seed) == [[0], [3], [3]]
 
 
-@pytest.mark.parametrize("mode", ["segmented-parquet", "csr"])
-def test_incremental_adjacency_serializes_writers_on_one_native_instance(
-    tmp_path: Path, mode: Layout
-) -> None:
+def test_incremental_adjacency_serializes_writers_on_one_native_instance(tmp_path: Path) -> None:
     settings = GraphArrowSettings(_env_file=None, ana_native_lazy_edges_enabled=True)
-    with native_adjacency_layout(mode, segment_nodes=2, incremental=True):
+    with native_adjacency_layout("segmented-parquet", segment_nodes=2, incremental=True):
         app = build_application(tmp_path, settings=settings)
     _seed(app)
     graph = app.use_cases.graph
@@ -294,14 +292,15 @@ def test_incremental_adjacency_serializes_writers_on_one_native_instance(
     assert pinned is not None and pinned["edge_id"].to_pylist() == [1, 2, 3]
 
 
-@pytest.mark.parametrize("mode", ["segmented-parquet", "csr"])
-def test_native_experimental_adjacency_on_s3(
-    moto_s3_filesystem: MotoS3Context, mode: Layout
-) -> None:
+def test_native_experimental_adjacency_on_s3(moto_s3_filesystem: MotoS3Context) -> None:
     settings = GraphArrowSettings(_env_file=None, ana_native_lazy_edges_enabled=True)
     root = f"{moto_s3_filesystem.bucket_uri}/segments"
     with native_adjacency_layout(
-        mode, segment_nodes=2, adaptive=True, read_cache_bytes=2**20, incremental=True
+        "segmented-parquet",
+        segment_nodes=2,
+        adaptive=True,
+        read_cache_bytes=2**20,
+        incremental=True,
     ):
         app = build_application(root, settings=settings, filesystem=moto_s3_filesystem.filesystem)
         _seed(app)
@@ -317,12 +316,11 @@ def test_native_experimental_adjacency_on_s3(
     assert ana_workflow(reopened, 0) == [[0], [3], [3]]
 
 
-@pytest.mark.parametrize("mode", ["segmented-parquet", "csr"])
-def test_native_experimental_adjacency_through_bolt(tmp_path: Path, mode: Layout) -> None:
+def test_native_experimental_adjacency_through_bolt(tmp_path: Path) -> None:
     settings = GraphArrowSettings(
         _env_file=None, bolt_port=0, bolt_host="127.0.0.1", snapshot_table_cache_max_bytes=0
     )
-    with native_adjacency_layout(mode, segment_nodes=2):
+    with native_adjacency_layout("segmented-parquet", segment_nodes=2):
         _seed(build_application(tmp_path, settings=settings))
         with run_bolt_server(tmp_path, settings=settings) as server:
             with GraphDatabase.driver(f"bolt://127.0.0.1:{server.port}", auth=None) as driver:
