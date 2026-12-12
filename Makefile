@@ -19,6 +19,7 @@ TCK_OUTPUT ?= $(TCK_CACHE_DIR)/cases.jsonl
 .PHONY: benchmark-cypher-columnar
 .PHONY: version
 .PHONY: tck
+.PHONY: test-rustfs
 
 help:
 	@printf "Available targets:\n"
@@ -33,6 +34,7 @@ help:
 	@printf "  make test-unit    Run the unit test suite\n"
 	@printf "  make test-integration Run the integration test suite\n"
 	@printf "  make test-integration-live Run live object-storage integration tests when env vars are configured\n"
+	@printf "  make test-rustfs   Run Native and Delta storage tests against RustFS in Docker\n"
 	@printf "  make coverage     Run the test suite with coverage\n"
 	@printf "  make tck          Run the pinned openCypher compatibility audit\n"
 	@printf "  make tck TCK_ARGS='--match Match7.feature'  Audit one feature\n"
@@ -103,6 +105,9 @@ test-integration:
 
 test-integration-live:
 	$(UV) run --extra cloud pytest -m "integration and live_storage" tests/integration
+
+test-rustfs:
+	GRAPHARROW_TEST_RUSTFS=1 $(UV) run --locked --extra delta pytest -m rustfs tests/integration
 
 coverage:
 	$(UV) run pytest -n "$(PYTEST_WORKERS)" --cov=grapharrow tests

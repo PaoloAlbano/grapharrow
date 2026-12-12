@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 from typing import cast
 from uuid import uuid4
 
+import numpy as np
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.compute as pc  # type: ignore[import-untyped]
 
@@ -63,6 +64,8 @@ _EDGE_RANGE_PATH = re.compile(
 )
 _DEFAULT_EDGE_RANGE_SIZE = 32_768
 NODE_RANGE_SIZE = 8192
+_ADJACENCY_SEGMENT_NODES = 8192
+_MAX_INCREMENTAL_ADJACENCY_EDITS = 4096
 
 
 def node_records_from_table(table: pa.Table) -> list[NodeRecord]:
@@ -119,6 +122,9 @@ def edge_records_from_table(table: pa.Table) -> list[EdgeRecord]:
 
 class GraphRepository:
     """Persist and load graph records from Parquet files."""
+
+    _adjacency_segment_nodes = _ADJACENCY_SEGMENT_NODES
+    _incremental_adjacency = True
 
     def __init__(
         self,
@@ -472,17 +478,29 @@ class GraphRepository:
     ) -> pa.Table:
         """Load adjacency-by-source tables referenced by ``files`` into one Arrow table."""
 
-        return self._parquet.read_dataset_table(
-            [self._absolute_location(dataset_file.path) for dataset_file in files],
-            schema=ADJACENCY_BY_SOURCE_SCHEMA,
-            predicates=predicates,
-        )
+        return self._load_segments(files, "src_id", predicates)
 
     def load_adjacency_by_dest_table(
         self, files: tuple[DatasetFile, ...], *, predicates: tuple[ScanPredicate, ...] = ()
     ) -> pa.Table:
         """Load adjacency-by-destination tables referenced by ``files`` into one Arrow table."""
 
+        return self._load_segments(files, "dst_id", predicates)
+
+    def _load_segments(
+        self, files: tuple[DatasetFile, ...], column: str, predicates: tuple[ScanPredicate, ...]
+    ) -> pa.Table:
+        if self._parquet.filter_pushdown_enabled:
+            for predicate in predicates:
+                if predicate.column == column and predicate.operator == "in":
+                    # Restrict manifest pruning to integral keys with the same comparison
+                    # semantics as the Parquet predicate.
+                    if isinstance(predicate.value, list | tuple) and all(
+                        type(key) is int for key in predicate.value
+                    ):
+                        keys = tuple(sorted(set(predicate.value)))
+                        files = tuple(_files_covering_keys(files, keys))
+                    break
         return self._parquet.read_dataset_table(
             [self._absolute_location(dataset_file.path) for dataset_file in files],
             schema=ADJACENCY_BY_SOURCE_SCHEMA,
@@ -671,7 +689,8 @@ class GraphRepository:
             filename=filename,
             relationship_types=relationship_types,
             edge_table=edge_table,
-            previous_snapshot=previous_snapshot,
+            previous_snapshot=previous_snapshot if previous_edges is not None else None,
+            previous_edge_table=previous_edge_table,
             unchanged=topology_groups,
         )
         edge_property_files = self._persist_edge_property_tables(
@@ -866,20 +885,19 @@ class GraphRepository:
         relationship_types: set[str],
         edge_table: pa.Table | None,
         previous_snapshot: SnapshotManifest | None,
+        previous_edge_table: pa.Table | None,
         unchanged: set[str],
     ) -> tuple[tuple[DatasetFile, ...], tuple[DatasetFile, ...]]:
         """Reuse intact indexes and build missing directions from canonical Arrow data."""
         by_source: dict[str, list[DatasetFile]] = {}
         by_dest: dict[str, list[DatasetFile]] = {}
-        if previous_snapshot is not None:
-            for files, grouped in (
-                (previous_snapshot.adjacency_by_source, by_source),
-                (previous_snapshot.adjacency_by_dest, by_dest),
-            ):
-                for dataset in files:
-                    rel_type = Path(dataset.path).parent.name
-                    if rel_type in unchanged:
-                        grouped.setdefault(rel_type, []).append(dataset)
+        previous_source = previous_snapshot.adjacency_by_source if previous_snapshot else ()
+        previous_dest = previous_snapshot.adjacency_by_dest if previous_snapshot else ()
+        for files, grouped in ((previous_source, by_source), (previous_dest, by_dest)):
+            for dataset in files:
+                rel_type = PurePosixPath(dataset.path).parent.name
+                if rel_type in unchanged:
+                    grouped.setdefault(rel_type, []).append(dataset)
 
         missing = relationship_types - (by_source.keys() & by_dest.keys())
         if missing:
@@ -887,34 +905,160 @@ class GraphRepository:
                 # Older manifests may lack a direction even when canonical edges are unchanged.
                 assert previous_snapshot is not None
                 edge_table = self.load_edge_table(previous_snapshot.edges)
+            if (
+                self._incremental_adjacency
+                and self._adjacency_segment_nodes
+                and not (missing & unchanged)
+                and previous_edge_table is not None
+                and sum(file.row_count for file in previous_source)
+                == sum(file.row_count for file in previous_dest)
+                == previous_edge_table.num_rows
+            ):
+                delta = _adjacency_topology_delta(previous_edge_table, edge_table)
+                if delta is not None:
+                    source_blocks = self._previous_adjacency_blocks(previous_source, missing)
+                    dest_blocks = self._previous_adjacency_blocks(previous_dest, missing)
+                    if source_blocks is not None and dest_blocks is not None:
+                        removed, added = delta
+                        return (
+                            _ordered_adjacency_files(
+                                by_source,
+                                self._patch_adjacency_blocks(
+                                    source_blocks, removed, added, filename, "src_id", missing
+                                ),
+                            ),
+                            _ordered_adjacency_files(
+                                by_dest,
+                                self._patch_adjacency_blocks(
+                                    dest_blocks, removed, added, filename, "dst_id", missing
+                                ),
+                            ),
+                        )
             if missing != relationship_types:
                 edge_table = edge_table.select(
                     [*ADJACENCY_BY_SOURCE_SCHEMA.names, "rel_type"]
                 ).filter(pc.is_in(edge_table["rel_type"], value_set=pa.array(list(missing))))
             for rel_type, endpoints in _adjacency_rows_by_type(edge_table, missing):
                 if rel_type not in by_source:
-                    by_source[rel_type] = [
-                        self._write_adjacency(endpoints, rel_type, filename, by_source=True)
-                    ]
+                    by_source[rel_type] = list(
+                        self._write_segments(
+                            endpoints, rel_type, "src_id", filename, previous_source
+                        )
+                    )
                 if rel_type not in by_dest:
-                    by_dest[rel_type] = [
-                        self._write_adjacency(endpoints, rel_type, filename, by_source=False)
-                    ]
+                    by_dest[rel_type] = list(
+                        self._write_segments(endpoints, rel_type, "dst_id", filename, previous_dest)
+                    )
         ordered_types = sorted(relationship_types)
         return (
             tuple(dataset for rel_type in ordered_types for dataset in by_source[rel_type]),
             tuple(dataset for rel_type in ordered_types for dataset in by_dest[rel_type]),
         )
 
-    def _write_adjacency(
+    def _previous_adjacency_blocks(
+        self, files: tuple[DatasetFile, ...], relationship_types: set[str]
+    ) -> dict[tuple[str, int], DatasetFile] | None:
+        blocks: dict[tuple[str, int], DatasetFile] = {}
+        width = self._adjacency_segment_nodes
+        for file in files:
+            path = PurePosixPath(file.path)
+            kind = path.parent.name
+            if kind not in relationship_types:
+                continue
+            if file.min_key is None or file.max_key is None or path.suffix != ".parquet":
+                return None
+            bucket = (file.min_key - 1) // width
+            if (
+                (file.max_key - 1) // width != bucket
+                or not path.name.startswith(f"segment-{bucket:020d}-")
+                or (kind, bucket) in blocks
+            ):
+                return None
+            blocks[kind, bucket] = file
+        return blocks
+
+    def _patch_adjacency_blocks(
+        self,
+        blocks: dict[tuple[str, int], DatasetFile],
+        removed: pa.Table,
+        added: pa.Table,
+        filename: str,
+        column: str,
+        relationship_types: set[str],
+    ) -> Generator[DatasetFile, None, None]:
+        removed_ids: dict[tuple[str, int], list[int]] = {}
+        additions: dict[tuple[str, int], list[dict[str, int]]] = {}
+        width = self._adjacency_segment_nodes
+        for row in removed.to_pylist():
+            if row["rel_type"] in relationship_types:
+                key = (row["rel_type"], (row[column] - 1) // width)
+                removed_ids.setdefault(key, []).append(row["edge_id"])
+        for row in added.to_pylist():
+            if row["rel_type"] in relationship_types:
+                key = (row.pop("rel_type"), (row[column] - 1) // width)
+                additions.setdefault(key, []).append(row)
+        for key in sorted(removed_ids.keys() | additions.keys()):
+            kind, bucket = key
+            previous = blocks.pop(key, None)
+            rows = (
+                self._load_segments((previous,), column, ())
+                if previous is not None
+                else ADJACENCY_BY_SOURCE_SCHEMA.empty_table()
+            )
+            if key in removed_ids:
+                ids = pa.array(removed_ids[key], type=pa.int64())
+                rows = rows.filter(pc.invert(pc.is_in(rows["edge_id"], value_set=ids)))
+            if key in additions:
+                rows = pa.concat_tables(
+                    [rows, pa.Table.from_pylist(additions[key], schema=ADJACENCY_BY_SOURCE_SCHEMA)]
+                )
+            if rows.num_rows:
+                rows = _sort_adjacency(rows, column)
+                yield self._write_adjacency_file(
+                    rows, kind, column, _segment_filename(rows, bucket, filename)
+                )
+        yield from blocks.values()
+
+    def _write_segments(
         self,
         endpoints: pa.Table,
         rel_type: str,
+        column: str,
         filename: str,
-        *,
-        by_source: bool,
+        previous: tuple[DatasetFile, ...],
+    ) -> Generator[DatasetFile, None, None]:
+        rows = _sort_adjacency(endpoints, column)
+        width = self._adjacency_segment_nodes
+        if not width:
+            yield self._write_adjacency_file(rows, rel_type, column, filename)
+            return
+        existing = {
+            PurePosixPath(file.path).name.split("-snapshot-", 1)[0]: file
+            for file in self.adjacency_files(previous, rel_type=rel_type)
+        }
+        ids = rows[column].combine_chunks().to_numpy()
+        buckets = ids // width - (ids % width == 0)
+        boundaries = np.flatnonzero(buckets[1:] != buckets[:-1]) + 1
+        start = 0
+        for stop in (*boundaries.tolist(), rows.num_rows):
+            segment = rows.slice(start, stop - start)
+            name = _segment_filename(segment, int(buckets[start]), filename)
+            old = existing.get(name.split("-snapshot-", 1)[0])
+            yield (
+                old
+                if old is not None
+                else self._write_adjacency_file(segment, rel_type, column, name)
+            )
+            start = stop
+
+    def _write_adjacency_file(
+        self,
+        table: pa.Table,
+        rel_type: str,
+        column: str,
+        filename: str,
     ) -> DatasetFile:
-        primary, secondary = ("src_id", "dst_id") if by_source else ("dst_id", "src_id")
+        by_source = column == "src_id"
         final_dir = (
             self._layout.adjacency_by_source_dir
             if by_source
@@ -922,11 +1066,8 @@ class GraphRepository:
         )
         final_path = self._join(final_dir, rel_type, filename)
         self._filesystem.create_dir(self._parent(final_path))
-        table = endpoints.sort_by(
-            [(primary, "ascending"), (secondary, "ascending"), ("edge_id", "ascending")]
-        )
         self._parquet.write_table(table, final_path)
-        keys = table[primary]
+        keys = table[column]
         return _dataset_file_for(
             path=final_path,
             layout=self._layout,
@@ -1243,6 +1384,49 @@ def _adjacency_rows_by_type(
     for stop in [*(index + 1 for index in boundaries), rows.num_rows]:
         yield kinds[start].as_py(), endpoints.slice(start, stop - start)
         start = stop
+
+
+def _sort_adjacency(table: pa.Table, column: str) -> pa.Table:
+    other = "dst_id" if column == "src_id" else "src_id"
+    return table.sort_by([(key, "ascending") for key in (column, other, "edge_id")])
+
+
+def _segment_filename(rows: pa.Table, bucket: int, filename: str) -> str:
+    """Identify identical adjacency blocks across immutable snapshots."""
+    digest = hashlib.blake2b(digest_size=16)
+    for column in rows.columns:
+        digest.update(column.combine_chunks().to_numpy(zero_copy_only=True))
+    return f"segment-{bucket:020d}-{digest.hexdigest()}-{filename}"
+
+
+def _ordered_adjacency_files(
+    reused: dict[str, list[DatasetFile]], updated: Iterable[DatasetFile]
+) -> tuple[DatasetFile, ...]:
+    files = [file for group in reused.values() for file in group]
+    files.extend(updated)
+    return tuple(sorted(files, key=lambda file: (PurePosixPath(file.path).parent.name, file.path)))
+
+
+def _adjacency_topology_delta(
+    before: pa.Table, after: pa.Table
+) -> tuple[pa.Table, pa.Table] | None:
+    """Match small appends or deletes. Other edits require a fresh adjacency index."""
+    difference = after.num_rows - before.num_rows
+    if not difference or abs(difference) > _MAX_INCREMENTAL_ADJACENCY_EDITS:
+        return None
+    columns = [*ADJACENCY_BY_SOURCE_SCHEMA.names, "rel_type"]
+    old, new = before.select(columns), after.select(columns)
+    if difference > 0:
+        if old.equals(new.slice(0, old.num_rows)):
+            return old.slice(0, 0), new.slice(old.num_rows)
+        return None
+    if new.equals(old.slice(0, new.num_rows)):
+        return old.slice(new.num_rows), new.slice(0, 0)
+    keep = pc.is_in(old["edge_id"], value_set=new["edge_id"])
+    removed = old.filter(pc.invert(keep))
+    if removed.num_rows == -difference and old.filter(keep).equals(new):
+        return removed, new.slice(0, 0)
+    return None
 
 
 def _nodes_table(records: list[NodeRecord]) -> pa.Table:

@@ -9,7 +9,8 @@ from neo4j import GraphDatabase
 
 from grapharrow.app import GraphArrowApplication, build_application
 from grapharrow.config import GraphArrowSettings
-from grapharrow.domain.records import EdgeRecord
+from grapharrow.domain.records import EdgeRecord, NodeRecord
+from grapharrow.domain.scan import ScanPredicate
 from grapharrow.interfaces.bolt import run_bolt_server
 from grapharrow.use_cases.ana import GraphArrowAgentBackend
 from grapharrow.use_cases.graph import GraphTransactionUseCase
@@ -33,6 +34,77 @@ def _seed(app: GraphArrowApplication) -> None:
             }
         )
     )
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_native_defaults_to_segmented_adjacency_and_retains_old_snapshots(
+    tmp_path: Path, legacy: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = GraphArrowSettings(_env_file=None, ana_native_lazy_edges_enabled=True)
+    if legacy:
+        with native_adjacency_layout("current", segment_nodes=8192):
+            app = build_application(tmp_path, settings=settings)
+    else:
+        app = build_application(tmp_path, settings=settings)
+    graph = app.use_cases.graph
+    before = graph.publish_records(
+        previous_state=graph.load_state(),
+        new_nodes=tuple(
+            NodeRecord(node_id, ("Probe",), {"serial": node_id})
+            for node_id in (1, 8192, 8193, 16385)
+        ),
+        new_edges=(
+            EdgeRecord(1, "LINK", 1, 8193, {}),
+            EdgeRecord(2, "LINK", 8192, 1, {}),
+            EdgeRecord(3, "LINK", 8193, 1, {}),
+            EdgeRecord(4, "LINK", 16385, 16385, {}),
+        ),
+    ).snapshot
+    expected_count = 1 if legacy else 3
+    assert len(before.adjacency_by_source) == len(before.adjacency_by_dest) == expected_count
+    if not legacy:
+        assert [(item.min_key, item.max_key) for item in before.adjacency_by_source] == [
+            (1, 8192),
+            (8193, 8193),
+            (16385, 16385),
+        ]
+
+    reopened = build_application(tmp_path, settings=settings)
+    store = reopened.repositories.graph
+    assert ana_workflow(reopened, 1) == [[8193]]
+    state, edge = reopened.use_cases.graph.create_edge(
+        src_id=1, dst_id=16385, rel_type="LINK", properties={}
+    )
+    after = state.snapshot
+    assert len(after.adjacency_by_source) == len(after.adjacency_by_dest) == 3
+    assert all(
+        Path(file.path).name.startswith("segment-")
+        for file in (*after.adjacency_by_source, *after.adjacency_by_dest)
+    )
+    if not legacy:
+        assert after.adjacency_by_source[1:] == before.adjacency_by_source[1:]
+        assert after.adjacency_by_dest[:2] == before.adjacency_by_dest[:2]
+    assert ana_workflow(reopened, 1) == [[8193], [16385]]
+    pinned = store.select_adjacency(before, "LINK", (1,), ("src_id",), max_rows=10)
+    assert pinned is not None and pinned["edge_id"].to_pylist() == [1]
+    assert select_nodes(reopened, (16385,), incoming=True)["edge_id"].to_pylist() == [
+        edge.edge_id,
+        4,
+    ]
+
+    scanned = []
+    read_dataset = store._parquet.read_dataset_table
+
+    def observe(paths, **kwargs):
+        scanned.extend(paths)
+        return read_dataset(paths, **kwargs)
+
+    monkeypatch.setattr(store._parquet, "read_dataset_table", observe)
+    selected = store.load_adjacency_by_source_table(
+        after.adjacency_by_source, predicates=(ScanPredicate("src_id", "in", (8193,)),)
+    )
+    assert selected["edge_id"].to_pylist() == [3]
+    assert scanned == [tmp_path / after.adjacency_by_source[1].path]
 
 
 @pytest.mark.parametrize("incremental", [False, True])

@@ -4,10 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Generator, Iterator, Sequence
 from contextlib import contextmanager
-from contextvars import ContextVar
 from functools import partial
-from hashlib import blake2b
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import patch
 
@@ -17,22 +15,16 @@ import pyarrow.compute as pc
 
 from grapharrow.adapters.parquet import ParquetAdapter
 from grapharrow.adapters.snapshot_tables import SnapshotTableCache
-from grapharrow.domain.records import EdgeRecord, NodeRecord
 from grapharrow.domain.scan import ScanPredicate
-from grapharrow.domain.snapshot import DatasetFile, SnapshotId, SnapshotManifest
+from grapharrow.domain.snapshot import DatasetFile, SnapshotManifest
 from grapharrow.repositories.graph import (
     ADJACENCY_BY_SOURCE_SCHEMA,
     GraphRepository,
-    PersistedGraph,
-    _adjacency_rows_by_type,
-    _dataset_file_for,
     _files_covering_keys,
 )
 
 Layout = Literal["current", "segmented-parquet"]
-_TOPOLOGY_COLUMNS = [*ADJACENCY_BY_SOURCE_SCHEMA.names, "rel_type"]
 _MAX_SELECTIVE_SEGMENTS = 4
-_MAX_INCREMENTAL_CHANGES = 4096
 _ORDERED_IDS = {b"edge_ids_strictly_increasing": b"true"}
 
 
@@ -47,7 +39,7 @@ def native_adjacency_layout(
 ) -> Iterator[None]:
     """Inject a repository while constructing benchmark applications."""
     if mode == "current":
-        factory = GraphRepository
+        factory = _UnsegmentedGraphRepository
     elif mode == "segmented-parquet":
         if segment_nodes <= 0:
             raise ValueError("The segment width must be positive.")
@@ -139,8 +131,14 @@ class _AdjacencyParquetAdapter(ParquetAdapter):
         )
 
 
+class _UnsegmentedGraphRepository(GraphRepository):
+    """Use one file per direction and relationship type for the benchmark baseline."""
+
+    _adjacency_segment_nodes = 0
+
+
 class SegmentedGraphRepository(GraphRepository):
-    """Keep Native snapshot commits and substitute only the derived adjacency datasets."""
+    """Benchmark different segment widths and an experimental adaptive reader."""
 
     def __init__(
         self,
@@ -152,12 +150,9 @@ class SegmentedGraphRepository(GraphRepository):
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
-        self.segment_nodes = segment_nodes
+        self._adjacency_segment_nodes = segment_nodes
         self.adaptive = adaptive
-        self.incremental = incremental
-        self._previous_edge_table: ContextVar[pa.Table | None] = ContextVar(
-            "previous_edge_table", default=None
-        )
+        self._incremental_adjacency = incremental
         if read_cache_bytes:
             self._parquet = _AdjacencyParquetAdapter(self._parquet, read_cache_bytes)
 
@@ -190,258 +185,3 @@ class SegmentedGraphRepository(GraphRepository):
         if self.adaptive and self.has_complete_adjacency(snapshot, rel_type, incoming=False):
             return True
         return super().has_relationship_type(snapshot, rel_type)
-
-    def persist_snapshot(
-        self,
-        *,
-        snapshot_id: SnapshotId,
-        nodes: list[NodeRecord],
-        edges: list[EdgeRecord],
-        previous_snapshot: SnapshotManifest | None = None,
-        previous_nodes: tuple[NodeRecord, ...] | None = None,
-        previous_edges: tuple[EdgeRecord, ...] | None = None,
-        previous_edge_table: pa.Table | None = None,
-        edge_table: pa.Table | None = None,
-    ) -> PersistedGraph:
-        token = self._previous_edge_table.set(previous_edge_table if self.incremental else None)
-        try:
-            return super().persist_snapshot(
-                snapshot_id=snapshot_id,
-                nodes=nodes,
-                edges=edges,
-                previous_snapshot=previous_snapshot,
-                previous_nodes=previous_nodes,
-                previous_edges=previous_edges,
-                previous_edge_table=previous_edge_table,
-                edge_table=edge_table,
-            )
-        finally:
-            self._previous_edge_table.reset(token)
-
-    def _persist_adjacency(
-        self,
-        *,
-        filename: str,
-        relationship_types: set[str],
-        edge_table: pa.Table | None,
-        previous_snapshot: SnapshotManifest | None,
-        unchanged: set[str],
-    ) -> tuple[tuple[DatasetFile, ...], tuple[DatasetFile, ...]]:
-        previous_source = previous_snapshot.adjacency_by_source if previous_snapshot else ()
-        previous_dest = previous_snapshot.adjacency_by_dest if previous_snapshot else ()
-        outgoing = [f for f in previous_source if PurePosixPath(f.path).parent.name in unchanged]
-        incoming = [f for f in previous_dest if PurePosixPath(f.path).parent.name in unchanged]
-        changed = relationship_types - unchanged
-        if changed:
-            assert edge_table is not None
-            previous_edge_table = self._previous_edge_table.get()
-            delta = None
-            if (
-                previous_edge_table is not None
-                and sum(file.row_count for file in previous_source)
-                == sum(file.row_count for file in previous_dest)
-                == previous_edge_table.num_rows
-            ):
-                delta = _topology_delta(previous_edge_table, edge_table)
-            if delta is not None:
-                # Resolve both sets of prior blocks before creating any replacement.
-                source_blocks = self._previous_blocks(previous_source, changed)
-                dest_blocks = self._previous_blocks(previous_dest, changed)
-                if source_blocks is not None and dest_blocks is not None:
-                    removed, added = delta
-                    outgoing.extend(
-                        self._patch_blocks(
-                            source_blocks, removed, added, filename, "src_id", changed
-                        )
-                    )
-                    incoming.extend(
-                        self._patch_blocks(dest_blocks, removed, added, filename, "dst_id", changed)
-                    )
-                    changed = set()
-        if changed:
-            assert edge_table is not None
-            if changed != relationship_types:
-                edge_table = edge_table.filter(
-                    pc.is_in(edge_table["rel_type"], value_set=pa.array(sorted(changed)))
-                )
-            for kind, endpoints in _adjacency_rows_by_type(edge_table, changed):
-                outgoing.extend(
-                    self._write_segments(endpoints, kind, "src_id", filename, previous_source)
-                )
-                incoming.extend(
-                    self._write_segments(endpoints, kind, "dst_id", filename, previous_dest)
-                )
-        return tuple(sorted(outgoing, key=lambda f: f.path)), tuple(
-            sorted(incoming, key=lambda f: f.path)
-        )
-
-    def _previous_blocks(
-        self, files: tuple[DatasetFile, ...], relationship_types: set[str]
-    ) -> dict[tuple[str, int], DatasetFile] | None:
-        blocks = {}
-        for file in files:
-            path = PurePosixPath(file.path)
-            kind = path.parent.name
-            if kind not in relationship_types:
-                continue
-            if (
-                file.min_key is None
-                or file.max_key is None
-                or not path.name.startswith("segment-")
-                or path.suffix != ".parquet"
-            ):
-                return None
-            bucket = (file.min_key - 1) // self.segment_nodes
-            if (
-                (file.max_key - 1) // self.segment_nodes != bucket
-                or not path.name.startswith(f"segment-{bucket:020d}-")
-                or (kind, bucket) in blocks
-            ):
-                return None
-            blocks[kind, bucket] = file
-        return blocks
-
-    def _patch_blocks(
-        self,
-        blocks: dict[tuple[str, int], DatasetFile],
-        removed: pa.Table,
-        added: pa.Table,
-        filename: str,
-        column: str,
-        relationship_types: set[str],
-    ) -> Iterator[DatasetFile]:
-        removed_ids: dict[tuple[str, int], list[int]] = {}
-        additions: dict[tuple[str, int], list[dict[str, Any]]] = {}
-        for row in removed.to_pylist():
-            if row["rel_type"] in relationship_types:
-                key = (row["rel_type"], (row[column] - 1) // self.segment_nodes)
-                removed_ids.setdefault(key, []).append(row["edge_id"])
-        for row in added.to_pylist():
-            if row["rel_type"] in relationship_types:
-                key = (row.pop("rel_type"), (row[column] - 1) // self.segment_nodes)
-                additions.setdefault(key, []).append(row)
-        touched = removed_ids.keys() | additions.keys()
-        for key in sorted(touched):
-            kind, bucket = key
-            previous = blocks.pop(key, None)
-            rows = (
-                self._load_segments((previous,), column, ())
-                if previous is not None
-                else pa.Table.from_batches([], ADJACENCY_BY_SOURCE_SCHEMA)
-            )
-            if key in removed_ids:
-                ids = pa.array(removed_ids[key], type=pa.int64())
-                rows = rows.filter(pc.invert(pc.is_in(rows["edge_id"], value_set=ids)))
-            if key in additions:
-                rows = pa.concat_tables(
-                    [rows, pa.Table.from_pylist(additions[key], schema=ADJACENCY_BY_SOURCE_SCHEMA)]
-                )
-            if rows.num_rows:
-                other = "dst_id" if column == "src_id" else "src_id"
-                rows = rows.sort_by([(name, "ascending") for name in (column, other, "edge_id")])
-                yield self._write_segment(rows, kind, column, bucket, filename, {})
-        yield from blocks.values()
-
-    def _write_segments(
-        self,
-        endpoints: pa.Table,
-        rel_type: str,
-        column: str,
-        filename: str,
-        previous: tuple[DatasetFile, ...],
-    ) -> Iterator[DatasetFile]:
-        other = "dst_id" if column == "src_id" else "src_id"
-        existing = {
-            PurePosixPath(f.path).name.split("-snapshot-", 1)[0]: f
-            for f in self.adjacency_files(previous, rel_type=rel_type)
-        }
-        rows = endpoints.sort_by([(key, "ascending") for key in (column, other, "edge_id")])
-        buckets = (rows[column].combine_chunks().to_numpy() - 1) // self.segment_nodes
-        stops = np.flatnonzero(buckets[1:] != buckets[:-1]) + 1
-        start = 0
-        for stop in [*stops.tolist(), rows.num_rows]:
-            yield self._write_segment(
-                rows.slice(start, stop - start),
-                rel_type,
-                column,
-                int(buckets[start]),
-                filename,
-                existing,
-            )
-            start = stop
-
-    def _write_segment(
-        self,
-        rows: pa.Table,
-        rel_type: str,
-        column: str,
-        bucket: int,
-        filename: str,
-        existing: dict[str, DatasetFile],
-    ) -> DatasetFile:
-        outgoing = column == "src_id"
-        root = (
-            self._layout.adjacency_by_source_dir if outgoing else self._layout.adjacency_by_dest_dir
-        )
-        segment = rows.combine_chunks()
-        digest = blake2b(digest_size=16)
-        for name in ADJACENCY_BY_SOURCE_SCHEMA.names:
-            digest.update(segment[name].chunk(0).to_numpy(zero_copy_only=True))
-        key = f"segment-{bucket:020d}-{digest.hexdigest()}"
-        if key in existing:
-            return existing[key]
-        directory = self._join(root, rel_type)
-        self._filesystem.create_dir(directory)
-        path = self._join(directory, f"{key}-{filename}")
-        self._parquet.write_table(segment, path)
-        return _dataset_file_for(
-            path=path,
-            layout=self._layout,
-            filesystem=self._filesystem,
-            kind="adjacency_by_source" if outgoing else "adjacency_by_dest",
-            row_count=segment.num_rows,
-            min_key=segment[column][0].as_py(),
-            max_key=segment[column][-1].as_py(),
-        )
-
-    def load_adjacency_by_source_table(
-        self, files: tuple[DatasetFile, ...], *, predicates: tuple[ScanPredicate, ...] = ()
-    ) -> pa.Table:
-        return self._load_segments(files, "src_id", predicates)
-
-    def load_adjacency_by_dest_table(
-        self, files: tuple[DatasetFile, ...], *, predicates: tuple[ScanPredicate, ...] = ()
-    ) -> pa.Table:
-        return self._load_segments(files, "dst_id", predicates)
-
-    def _load_segments(
-        self, files: tuple[DatasetFile, ...], column: str, predicates: tuple[ScanPredicate, ...]
-    ) -> pa.Table:
-        for predicate in predicates:
-            if predicate.column == column and predicate.operator == "in":
-                keys = tuple(sorted(set(predicate.value)))
-                files = tuple(_files_covering_keys(files, keys))
-                break
-        paths = [self._absolute_location(f.path) for f in files]
-        return self._parquet.read_dataset_table(
-            paths, schema=ADJACENCY_BY_SOURCE_SCHEMA, predicates=predicates
-        )
-
-
-def _topology_delta(before: pa.Table, after: pa.Table) -> tuple[pa.Table, pa.Table] | None:
-    """Derive small appends and deletes, with a full rebuild for other graph edits."""
-    difference = after.num_rows - before.num_rows
-    if not difference or abs(difference) > _MAX_INCREMENTAL_CHANGES:
-        return None
-    old, new = before.select(_TOPOLOGY_COLUMNS), after.select(_TOPOLOGY_COLUMNS)
-    if difference > 0:
-        if old.equals(new.slice(0, old.num_rows)):
-            return old.slice(0, 0), new.slice(old.num_rows)
-        return None
-    if new.equals(old.slice(0, new.num_rows)):
-        return old.slice(new.num_rows), new.slice(0, 0)
-    keep = pc.is_in(old["edge_id"], value_set=new["edge_id"])
-    removed = old.filter(pc.invert(keep))
-    if removed.num_rows == -difference and old.filter(keep).equals(new):
-        return removed, new.slice(0, 0)
-    return None

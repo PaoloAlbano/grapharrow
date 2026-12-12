@@ -65,6 +65,9 @@ def delta_database(
     pytest.importorskip("deltalake")
     if request.param == "local":
         return tmp_path / "delta-db", GraphArrowSettings(storage_backend="delta")
+    if request.param == "rustfs":
+        address, settings = request.getfixturevalue("rustfs_database")
+        return address, settings.model_copy(update={"storage_backend": "delta"})
     moto: MotoS3Context = request.getfixturevalue("moto_s3_filesystem")
     return f"{moto.bucket_uri}/delta-db", GraphArrowSettings(
         storage_backend="delta",
@@ -1723,7 +1726,11 @@ def test_delta_rejects_incompatible_metadata_without_writing(
     assert DeltaTable(uri).version() == 1
 
 
-@pytest.mark.parametrize("delta_database", ["local", "s3"], indirect=True)
+@pytest.mark.parametrize(
+    "delta_database",
+    ["local", "s3", pytest.param("rustfs", marks=pytest.mark.rustfs)],
+    indirect=True,
+)
 @pytest.mark.parametrize("incremental", [False, True])
 def test_delta_point_sets_rebase_disjoint_ranges_without_rewriting_metadata(
     delta_database: tuple[str | Path, GraphArrowSettings],
@@ -1774,8 +1781,16 @@ def test_delta_point_sets_rebase_disjoint_ranges_without_rewriting_metadata(
     )
 
 
-@pytest.mark.parametrize("delta_database", ["local"], indirect=True)
-@pytest.mark.parametrize("concurrent_change", ["same_range", "catalog", "compact"])
+@pytest.mark.parametrize(
+    ("delta_database", "concurrent_change"),
+    [
+        ("local", "same_range"),
+        ("local", "catalog"),
+        ("local", "compact"),
+        pytest.param("rustfs", "same_range", marks=pytest.mark.rustfs),
+    ],
+    indirect=["delta_database"],
+)
 def test_delta_point_set_rejects_conflicting_changes(
     delta_database: tuple[str | Path, GraphArrowSettings], concurrent_change: str
 ) -> None:
@@ -1811,6 +1826,8 @@ def test_delta_point_set_rejects_conflicting_changes(
     current = first.use_cases.graph.load_state()
     assert current.snapshot == latest
     assert current.edges[0].properties == {"since": 2019}
+    if concurrent_change == "same_range":
+        assert current.edges[1].properties == {"since": 2026}
     if concurrent_change == "catalog":
         assert [index.name for index in current.catalog.indexes] == ["author_name"]
 

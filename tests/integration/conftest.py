@@ -12,6 +12,7 @@ from moto.server import ThreadedMotoServer
 
 from grapharrow.adapters import FileSystemAdapter
 from grapharrow.config import GraphArrowSettings
+from tests.integration.rustfs import BUCKET, rustfs_service
 from tests.integration.support import LocalDiskContext, MotoS3Context, RemoteObjectStorageContext
 
 
@@ -66,6 +67,19 @@ def local_disk_database() -> Iterator[LocalDiskContext]:
         yield LocalDiskContext(root_dir=root_dir, database_dir=database_dir)
     finally:
         shutil.rmtree(root_dir, ignore_errors=True)
+
+
+@pytest.fixture(scope="session")
+def rustfs_settings() -> Iterator[GraphArrowSettings]:
+    if os.environ.get("GRAPHARROW_TEST_RUSTFS") != "1":
+        pytest.skip("Run make test-rustfs to start the disposable RustFS container.")
+    with rustfs_service() as settings:
+        yield settings
+
+
+@pytest.fixture
+def rustfs_database(rustfs_settings: GraphArrowSettings) -> tuple[str, GraphArrowSettings]:
+    return f"s3://{BUCKET}/{uuid4().hex}", rustfs_settings
 
 
 def _live_object_storage_context(

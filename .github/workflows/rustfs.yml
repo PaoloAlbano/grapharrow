@@ -1,0 +1,64 @@
+name: RustFS Storage Tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/grapharrow/adapters/**'
+      - 'src/grapharrow/core/**'
+      - 'src/grapharrow/domain/**'
+      - 'src/grapharrow/repositories/**'
+      - 'src/grapharrow/storage/**'
+      - 'src/grapharrow/app.py'
+      - 'src/grapharrow/config.py'
+      - 'src/grapharrow/use_cases/graph.py'
+      - 'tests/integration/conftest.py'
+      - 'tests/integration/rustfs.py'
+      - 'tests/integration/test_delta_backend.py'
+      - 'tests/integration/test_rustfs.py'
+      - '.github/workflows/rustfs.yml'
+      - 'Makefile'
+      - 'pyproject.toml'
+      - 'uv.lock'
+  pull_request:
+    paths:
+      - 'src/grapharrow/adapters/**'
+      - 'src/grapharrow/core/**'
+      - 'src/grapharrow/domain/**'
+      - 'src/grapharrow/repositories/**'
+      - 'src/grapharrow/storage/**'
+      - 'src/grapharrow/app.py'
+      - 'src/grapharrow/config.py'
+      - 'src/grapharrow/use_cases/graph.py'
+      - 'tests/integration/conftest.py'
+      - 'tests/integration/rustfs.py'
+      - 'tests/integration/test_delta_backend.py'
+      - 'tests/integration/test_rustfs.py'
+      - '.github/workflows/rustfs.yml'
+      - 'Makefile'
+      - 'pyproject.toml'
+      - 'uv.lock'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustfs-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rustfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+      - run: make test-rustfs
