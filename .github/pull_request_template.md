@@ -1,16 +1,17 @@
-## Problem and resulting behavior
+## Summary
 
-Describe the problem and what a user can do after this change. Link related issues.
+<!-- What changed and why? Link a related issue if there is one. -->
 
-## Validation
+## Testing
 
-Describe the relevant tests and results. For performance claims, include the
-workload, environment, correctness checks and comparable measurements.
+<!--
+What did you run, and what were the results?
+For performance changes, include the workload and before/after numbers.
+-->
 
-## Compatibility and documentation
+## User impact
 
-Describe API, query semantics, storage or dependency changes and relevant
-documentation updates. State any known limitations.
-
-- [ ] Versioned code, comments and documentation are in English.
-- [ ] The change excludes credentials, private plans and local experiment output.
+<!--
+Optional. Mention changes to APIs, defaults, or on-disk formats,
+and any upgrade steps users need to take. Remove this section if unused.
+-->

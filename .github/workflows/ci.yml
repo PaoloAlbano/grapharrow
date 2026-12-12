@@ -89,7 +89,7 @@ jobs:
       - name: Test local backends and interfaces
         run: >-
           uv run --frozen --all-extras pytest -n auto
-          -m "not live_storage and not neo4j_reference"
+          -m "not live_storage and not neo4j_reference and not rustfs"
 
   distributions:
     name: Build wheel and source distribution

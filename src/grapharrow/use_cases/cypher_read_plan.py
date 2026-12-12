@@ -66,7 +66,35 @@ def try_tabular_read(
             return executor._execute_match(compiled, arrow=arrow, state=state)
         if isinstance(compiled, core.CompiledMatchWithQuery):
             return executor._execute_match_with(compiled, state=state)
-        return executor._execute_match_optional(compiled, state=state)
+        return executor._execute_match_optional(
+            compiled, state=state, bounded_optional=_bounded_optional_path(compiled)
+        )
+
+
+def _bounded_optional_path(query: core.CompiledMatchOptionalQuery) -> core.PathPattern | None:
+    """Recognize the validated scalar projection that can window the optional inputs."""
+    if not query.distinct or query.limit is None or not query.order_by:
+        return None
+    if len(query.optional_patterns) != 1:
+        return None
+    pattern = query.optional_patterns[0]
+    if not isinstance(pattern, core.PathPattern) or len(pattern.steps) != 1:
+        return None
+    (step,) = pattern.steps
+    leading = query.order_by[0]
+    if (
+        leading.variable != pattern.start.variable
+        or leading.metadata_only
+        or core._decode_function_field(leading.field) is not None
+        or pattern.start.labels
+        or pattern.start.properties
+        or step.direction != "outgoing"
+        or step.exclude_self_loops
+        or step.variable in {pattern.start.variable, step.node.variable}
+        or not core._can_apply_projected_distinct_window(query.return_items, query.order_by)
+    ):
+        return None
+    return pattern
 
 
 def _compatible_property_types(

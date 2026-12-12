@@ -817,14 +817,14 @@ class ColumnarReadRuntime:
         match: core.CompiledMatchQuery,
         query: ReadQuery,
     ) -> QueryResult:
-        from grapharrow.use_cases.cypher_traversal_aggregate import try_group_two_hop_path
+        from grapharrow.use_cases.cypher_traversal_aggregate import try_group_weighted_path
 
         logical = core._build_match_logical_plan(match)
         if logical is None or not isinstance(plan := logical.root, AggregateCountPlan):
             raise UnsupportedColumnar
         executor = self.runtime.executor
         with graph.borrow_tabular_state() as state:
-            grouped = try_group_two_hop_path(
+            grouped = try_group_weighted_path(
                 plan,
                 state,
                 adjacency_loader=executor._adjacency_loader_for_state(state),

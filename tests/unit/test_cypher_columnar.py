@@ -171,6 +171,56 @@ def test_ordered_distinct_and_grouped_pipelines_reuse_tabular_matching(
 
 
 @pytest.mark.parametrize("backend", ["native", "delta"])
+def test_optional_distinct_limits_source_keys_without_losing_ties_or_nulls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    if backend == "delta":
+        pytest.importorskip("deltalake")
+    app = build_application(
+        tmp_path / backend, settings=GraphArrowSettings(storage_backend=backend)
+    )
+    execute = app.use_cases.cypher.execute
+    execute(
+        "CREATE (:Source {k:-1}), (wrong:Source {k:0}), "
+        "(first:Source {k:1}), (tied:Source {k:1}), "
+        "(:Source {k:2}), (:Source {k:3}), (:Source {k:4}), (:Source {k:5}), "
+        "(:Source {k:6}), (:Source {k:7}), (:Source {k:8}), (:Source), "
+        "(a:Target {name:'a'}), (z:Target {name:'z'}), (other:Other {name:'other'}), "
+        "(wrong)-[:LINK]->(other), (first)-[:LINK]->(z), "
+        "(tied)-[:LINK]->(a), (tied)-[:LINK]->(a)"
+    )
+    base = (
+        "MATCH (s:Source) OPTIONAL MATCH (s)-[r:LINK]->(t:Target) "
+        "RETURN DISTINCT s.k AS k, t.name AS name, type(r) AS rel "
+    )
+    queries = (
+        base + "ORDER BY k, name, rel SKIP 2 LIMIT 1",
+        base + "ORDER BY k, name, rel LIMIT 1",
+        base + "ORDER BY k, name, rel LIMIT 2",
+        base + "ORDER BY name, k, rel LIMIT 1",
+        base + "ORDER BY k, name, rel LIMIT 20",
+    )
+    with monkeypatch.context() as patch:
+        patch.setenv("GRAPHARROW_DISABLE_CYPHER_LIMIT_OPTIMIZATIONS", "1")
+        expected = [execute(query) for query in queries]
+    assert expected[0].rows == ({"k": 1, "name": "a", "rel": "LINK"},)
+    assert expected[1].rows == ({"k": -1, "name": None, "rel": None},)
+    assert expected[2].rows == expected[1].rows + ({"k": 0, "name": None, "rel": None},)
+    assert expected[4].rows[-1] == {"k": None, "name": None, "rel": None}
+
+    input_sizes: list[tuple[int, bool]] = []
+    original = cypher_module._optional_match_patterns_from_input_table
+
+    def observe(table: pa.Table, *args: Any, **kwargs: Any) -> pa.Table:
+        input_sizes.append((table.num_rows, kwargs.get("correlated_path") is not None))
+        return original(table, *args, **kwargs)
+
+    monkeypatch.setattr(cypher_module, "_optional_match_patterns_from_input_table", observe)
+    assert [execute(query) for query in queries] == expected
+    assert input_sizes == [(4, True), (1, True), (2, True), (12, False), (12, False)]
+
+
+@pytest.mark.parametrize("backend", ["native", "delta"])
 def test_tabular_pipeline_preserves_mixed_numeric_and_signed_zero_distinct(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:

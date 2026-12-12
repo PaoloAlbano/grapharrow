@@ -342,7 +342,15 @@ The repository already contains:
 
 - local-disk integration tests
 - S3-compatible integration tests via `moto`
+- S3-compatible integration tests using RustFS in Docker
 - optional live integration tests for real S3, GCS, and Azure accounts
+
+Run `make test-rustfs` with Docker and uv to check Native snapshot visibility
+after an edge is added or deleted, plus Delta writes to disjoint ranges and
+conflicts within a range. It runs a pinned RustFS image on loopback with
+temporary storage. The **RustFS Storage Tests** workflow runs the same
+command on storage-related pull requests, matching pushes to `main`, and
+on demand in GitHub Actions.
 
 To run the live storage tests, configure one or more writable base URIs:
 

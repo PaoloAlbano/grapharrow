@@ -14,6 +14,19 @@ The database path selects the physical storage. Use a filesystem path, an
 Use the same backend and database URI on every replica. Start a Delta database at
 a new path. The Native and Delta formats require separate database roots.
 
+## Native adjacency
+
+Native writes derived Parquet adjacency in ranges of 8,192 node IDs. Outgoing
+indexes are partitioned by source ID and incoming indexes by destination ID,
+within each relationship type. Selective reads use the active snapshot's file
+bounds to skip unrelated ranges. Small relationship additions and deletions
+replace the affected ranges and reuse the other immutable files.
+
+Existing single-file adjacency remains readable. A topology change rewrites
+the affected relationship type in the segmented layout. Native compaction
+rebuilds the indexes for the current graph in one new snapshot. Previous
+snapshots retain their existing files.
+
 ## Delta Lake setup
 
 The default runtime Docker image includes Delta support. For a source checkout,
@@ -73,7 +86,7 @@ ANA also retains one recent schema and reuses relationship statistics for
 unchanged edge ranges within its schema cache budget. Unchanged node files
 can share node tables, label projections, observed node properties, and node
 lookups across Delta snapshots. `GRAPHARROW_ANA_NODE_LOOKUP_CACHE_MAX_BYTES`
-bounds the most recent Delta node lookup retained between sessions. It
+bounds the most recent node lookup retained between sessions on either backend. It
 defaults to 16 MiB. Set it to `0` to retain lookups only while sessions use them.
 
 A general mutation publishes only against its captured base version. For

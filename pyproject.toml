@@ -80,6 +80,8 @@ include = [
   "/scripts/benchmark_ana_traversals.py",
   "/scripts/benchmark_shared_adjacency.py",
   "/scripts/benchmark_ana_seed_discovery.py",
+  "/scripts/benchmark_native_adjacency.py",
+  "/scripts/native_adjacency_prototype.py",
 ]
 
 [tool.pytest.ini_options]
@@ -88,6 +90,7 @@ testpaths = ["tests/unit", "tests/integration"]
 markers = [
   "integration: marks integration tests that may require additional services or slower setup",
   "live_storage: marks integration tests that target real cloud object storage accounts",
+  "rustfs: marks integration tests that require the opt-in RustFS Docker fixture",
   "neo4j_reference: compares ANA workflows and Cypher semantics against a disposable reference service",
 ]
 

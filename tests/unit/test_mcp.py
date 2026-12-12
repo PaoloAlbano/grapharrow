@@ -294,10 +294,18 @@ def test_mcp_returns_schema_constraints_and_indexes(tmp_path: Path) -> None:
         },
     ]
     assert node_properties[0]["checksum"] is not None
+    outgoing_path = Path(adjacency_by_source[0]["path"])
+    incoming_path = Path(adjacency_by_dest[0]["path"])
+    assert outgoing_path.parent.as_posix() == "derived/adjacency/by_source/WORKS_AT"
+    assert incoming_path.parent.as_posix() == "derived/adjacency/by_dest/WORKS_AT"
+    assert outgoing_path.name.startswith("segment-00000000000000000000-")
+    assert incoming_path.name.startswith("segment-00000000000000000000-")
+    assert outgoing_path.name.endswith(f"-{filename}")
+    assert incoming_path.name.endswith(f"-{filename}")
     assert adjacency_by_source == [
         {
             "relationship_type": "WORKS_AT",
-            "path": f"derived/adjacency/by_source/WORKS_AT/{filename}",
+            "path": outgoing_path.as_posix(),
             "row_count": 1,
             "checksum": adjacency_by_source[0]["checksum"],
             "checksum_algorithm": "sha256",
@@ -309,7 +317,7 @@ def test_mcp_returns_schema_constraints_and_indexes(tmp_path: Path) -> None:
     assert adjacency_by_dest == [
         {
             "relationship_type": "WORKS_AT",
-            "path": f"derived/adjacency/by_dest/WORKS_AT/{filename}",
+            "path": incoming_path.as_posix(),
             "row_count": 1,
             "checksum": adjacency_by_dest[0]["checksum"],
             "checksum_algorithm": "sha256",
