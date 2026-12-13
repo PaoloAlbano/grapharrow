@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import cached_property
 
@@ -11,6 +12,8 @@ import pyarrow.dataset as ds  # type: ignore[import-untyped]
 import pyarrow.fs as pafs  # type: ignore[import-untyped]
 from deltalake import DeltaTable
 from deltalake.fs import DeltaStorageHandler
+
+EDGE_ENDPOINT_STAT_COLUMNS = ("min.src_id", "max.src_id", "min.dst_id", "max.dst_id")
 
 
 @dataclass(frozen=True)
@@ -54,7 +57,13 @@ class DeltaReadView:
             metadata.description,
             schema,
             delta_schema.to_json(),
-            actions.select([*columns, "size_bytes"]),
+            actions.select(
+                [
+                    *columns,
+                    "size_bytes",
+                    *(name for name in EDGE_ENDPOINT_STAT_COLUMNS if name in actions.column_names),
+                ]
+            ),
             {kind: tuple(files) for kind, files in grouped.items()},
             uri.rstrip("/"),
             options,
@@ -81,13 +90,16 @@ class DeltaReadView:
         )
 
     def partition_dataset(self, kind: str, *, include_ranges: bool) -> ds.Dataset:
-        filesystem = self._filesystem
-        parquet = self._format
         kinds = (
             (label for label in self._files if label == kind or label.startswith(f"{kind}-"))
             if include_ranges
             else (kind,)
         )
+        return self.partitions_dataset(kinds)
+
+    def partitions_dataset(self, kinds: Iterable[str]) -> ds.Dataset:
+        filesystem = self._filesystem
+        parquet = self._format
         fragments: list[ds.ParquetFileFragment] = []
         for label in kinds:
             predicate = ds.field("kind") == label

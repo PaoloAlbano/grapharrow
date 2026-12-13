@@ -38,6 +38,8 @@ from grapharrow.storage.models import (
 )
 
 NodePropertyScan: TypeAlias = Callable[[list[str] | None, tuple[ScanPredicate, ...]], pa.Table]
+MAX_SELECTIVE_ADJACENCY_SOURCES = 32
+MAX_SELECTIVE_ADJACENCY_ROWS = 32_768
 
 if TYPE_CHECKING:
     from grapharrow.use_cases.graph import GraphState
@@ -148,6 +150,17 @@ class GraphStore(Protocol):
     def relationship_type_counts(snapshot: SnapshotManifest) -> dict[str, int] | None:
         """Return the manifest's per-type adjacency counts when names can be resolved."""
         ...
+
+    def select_adjacency(
+        self,
+        snapshot: SnapshotManifest,
+        rel_type: str,
+        node_ids: tuple[int, ...],
+        columns: tuple[str, ...],
+        *,
+        max_rows: int,
+        canonical_order: bool = True,
+    ) -> pa.Table | None: ...
 
     def load_adjacency_by_source_table(
         self, files: tuple[DatasetFile, ...], *, predicates: tuple[ScanPredicate, ...] = ()

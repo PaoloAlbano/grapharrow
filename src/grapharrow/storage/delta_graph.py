@@ -90,6 +90,8 @@ class DeltaEdgeRange:
     partition: str
     files: tuple[DatasetFile, ...]
     width: int
+    source_bounds: tuple[int, int] | None = None
+    destination_bounds: tuple[int, int] | None = None
 
 
 class DeltaGraphStore:
@@ -102,6 +104,7 @@ class DeltaGraphStore:
         read_partition: Callable[[SnapshotId, str, list[str], object], pa.Table],
         *,
         edge_ranges: Callable[[SnapshotId], tuple[DeltaEdgeRange, ...]],
+        read_edge_partitions: Callable[[SnapshotId, tuple[str, ...], object, int], pa.Table],
         node_partitions: Callable[[SnapshotId], dict[str, tuple[DatasetFile, ...]]],
         read_node_range: Callable[[SnapshotId, str, list[str], object], pa.Table],
         snapshot_tables: SnapshotTableCache,
@@ -109,6 +112,7 @@ class DeltaGraphStore:
     ) -> None:
         self._read_partition = read_partition
         self._edge_ranges = edge_ranges
+        self._read_edge_partitions = read_edge_partitions
         self._node_partitions = node_partitions
         self._read_node_range = read_node_range
         self._snapshot_tables = snapshot_tables
@@ -297,6 +301,7 @@ class DeltaGraphStore:
         columns: tuple[str, ...],
         *,
         max_rows: int,
+        canonical_order: bool = True,
     ) -> pa.Table | None:
         """Read matching immutable ranges for a small ANA frontier."""
         schema = ADJACENCY_BY_SOURCE_SCHEMA
@@ -305,12 +310,46 @@ class DeltaGraphStore:
         if not node_ids:
             return schema.empty_table()
         ranges = self._edge_ranges(snapshot.snapshot_id)
-        if not self._filter_pushdown_enabled or not 1 < len(ranges) <= _MAX_INDEXED_ENDPOINT_RANGES:
+        if not self._filter_pushdown_enabled or not ranges:
             return None
         if (
             self._snapshot_tables.project_cached(("edge_topology", snapshot.edges), schema.names)
             is not None
         ):
+            return None
+        expression = ds.field(columns[0]).isin(node_ids)
+        if len(columns) == 2:
+            expression = expression | ds.field(columns[1]).isin(node_ids)
+        expression = (ds.field("rel_type") == rel_type) & expression
+        # Key reusable reads by the immutable files and the complete selection.
+        suffix = "/".join((quote(rel_type, safe=""), *columns, ",".join(map(str, node_ids))))
+        # Unordered Cypher projections can use a grouped scan. Canonical-order
+        # callers keep the per-range cache so they can reuse unchanged ranges.
+        pruned = None if canonical_order else _prune_endpoint_ranges(ranges, node_ids, columns)
+        if pruned is not None:
+            if not pruned:
+                return schema.empty_table()
+            key = tuple(
+                DatasetFile(f"{file.path}#{suffix}/{max_rows}", file.row_count, file.kind)
+                for item in pruned
+                for file in item.files
+            )
+            with self._snapshot_tables.borrow(
+                ("edge_range_neighbors", key),
+                partial(
+                    self._read_edge_partitions,
+                    snapshot.snapshot_id,
+                    tuple(item.partition for item in pruned),
+                    expression,
+                    max_rows + 1,
+                ),
+            ) as rows:
+                candidates = rows.cast(schema)
+            if candidates.num_rows > max_rows:
+                return None
+            return candidates
+
+        if not 1 < len(ranges) <= _MAX_INDEXED_ENDPOINT_RANGES:
             return None
         rows_per_range = [sum(file.row_count for file in item.files) for item in ranges]
         # Each distinct endpoint takes at most eight bytes. Reserve half of
@@ -332,15 +371,8 @@ class DeltaGraphStore:
             # cheaper to scan once, especially with a cold index.
             if i == len(selected) == _ENDPOINT_RANGE_SAMPLE or 2 * len(selected) > len(ranges):
                 return None
-        expression = ds.field(columns[0]).isin(node_ids)
-        if len(columns) == 2:
-            expression = expression | ds.field(columns[1]).isin(node_ids)
-        expression = (ds.field("rel_type") == rel_type) & expression
         tables = []
         matched = 0
-        # Query identity is based on immutable files, so readers of adjacent
-        # snapshots can share the same small, filtered projection.
-        suffix = "/".join((quote(rel_type, safe=""), *columns, ",".join(map(str, node_ids))))
         for item in selected:
             key = tuple(
                 DatasetFile(f"{file.path}#{suffix}", file.row_count, file.kind)
@@ -364,7 +396,8 @@ class DeltaGraphStore:
                 tables.append(table)
         if not tables:
             return schema.empty_table()
-        return pa.concat_tables(tables).sort_by([("edge_id", "ascending")])
+        candidates = pa.concat_tables(tables)
+        return candidates.sort_by("edge_id") if canonical_order else candidates
 
     def _load_range_endpoints(self, snapshot_id: SnapshotId, item: DeltaEdgeRange) -> pa.Table:
         cached = self._snapshot_tables.project_cached(
@@ -648,6 +681,25 @@ def _label_projection_files(files: tuple[DatasetFile, ...], label: str) -> tuple
     return tuple(
         DatasetFile(f"{item.path}#{suffix}", item.row_count, "node_properties") for item in files
     )
+
+
+def _prune_endpoint_ranges(
+    ranges: tuple[DeltaEdgeRange, ...], node_ids: tuple[int, ...], columns: tuple[str, ...]
+) -> tuple[DeltaEdgeRange, ...] | None:
+    ids = sorted(node_ids)
+    selected = []
+    for item in ranges:
+        for column in columns:
+            bounds = item.source_bounds if column == "src_id" else item.destination_bounds
+            if bounds is None:
+                return None
+            first = bisect_left(ids, bounds[0])
+            if first < len(ids) and ids[first] <= bounds[1]:
+                selected.append(item)
+                break
+    if len(ranges) > 1 and len(selected) * 2 > len(ranges):
+        return None
+    return tuple(selected)
 
 
 def _select_node_label(nodes: pa.Table, label: str) -> pa.Table:

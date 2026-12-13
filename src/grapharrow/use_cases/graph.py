@@ -46,6 +46,7 @@ from grapharrow.repositories.graph import (
     _nodes_table,
 )
 from grapharrow.storage.contracts import (
+    MAX_SELECTIVE_ADJACENCY_ROWS,
     CatalogStore,
     GraphStore,
     NodePropertyScan,
@@ -481,6 +482,23 @@ class GraphStateUseCase:
         if counts is None or sum(counts.values()) != total or f"`{rel_type}`" in counts:
             return None
         return counts.get(rel_type, 0)
+
+    def select_snapshot_adjacency(
+        self, rel_type: str, node_ids: tuple[int, ...], *, incoming: bool
+    ) -> pa.Table | None:
+        """Read a small directed frontier under one published snapshot."""
+        column = "dst_id" if incoming else "src_id"
+        with self._storage_backend.borrow_current_snapshot() as snapshot:
+            if not self.has_complete_adjacency(snapshot, rel_type, incoming=incoming):
+                return None
+            return self._graph_store.select_adjacency(
+                snapshot,
+                rel_type,
+                node_ids,
+                (column,),
+                max_rows=MAX_SELECTIVE_ADJACENCY_ROWS,
+                canonical_order=False,
+            )
 
     @writer_locked
     def create_node(

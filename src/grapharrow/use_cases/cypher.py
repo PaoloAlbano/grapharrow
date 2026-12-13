@@ -1350,6 +1350,12 @@ class CypherQueryUseCase:
             counted = self._try_snapshot_count(query, state)
             if counted is not None:
                 return counted
+            if state is None:
+                from grapharrow.use_cases.cypher_selective_expand import try_id_expand
+
+                selected = try_id_expand(self, query, arrow=arrow)
+                if selected is not None:
+                    return selected
         deferred = try_entity_projection(self, query, state)
         if deferred is not None:
             return deferred

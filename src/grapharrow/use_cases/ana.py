@@ -22,6 +22,12 @@ from grapharrow.app import GraphArrowApplication
 from grapharrow.core import property_codec
 from grapharrow.core.errors import StorageError
 from grapharrow.repositories import GraphRepository
+from grapharrow.storage.contracts import (
+    MAX_SELECTIVE_ADJACENCY_ROWS as _MAX_SELECTIVE_EXPAND_EDGES,
+)
+from grapharrow.storage.contracts import (
+    MAX_SELECTIVE_ADJACENCY_SOURCES as _MAX_SELECTIVE_EXPAND_SOURCES,
+)
 from grapharrow.storage.delta_graph import DeltaGraphStore
 from grapharrow.use_cases import ana_patterns, ana_roles, ana_search
 from grapharrow.use_cases.ana_edge_statistics import schema_property_type as _property_type
@@ -38,8 +44,6 @@ from grapharrow.use_cases.ana_schema_cache import SnapshotSchema
 from grapharrow.use_cases.graph import GraphTabularState
 
 _MAX_SCHEMA_LABEL_PAIRS = 1_048_576
-_MAX_SELECTIVE_EXPAND_SOURCES = 32
-_MAX_SELECTIVE_EXPAND_EDGES = 32_768
 
 
 class GraphArrowAgentBackend(AnaRuntime):

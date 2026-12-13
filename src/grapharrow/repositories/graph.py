@@ -591,6 +591,7 @@ class GraphRepository:
         columns: tuple[str, ...],
         *,
         max_rows: int,
+        canonical_order: bool = True,
     ) -> pa.Table | None:
         """Read Native adjacency for a small frontier in canonical edge order."""
         keys = pa.array(node_ids, type=pa.int64())
@@ -635,7 +636,7 @@ class GraphRepository:
                     if rows.num_rows:
                         selected.append(rows)
         edges = pa.Table.from_batches(selected, schema=ADJACENCY_BY_SOURCE_SCHEMA)
-        if count <= 1:
+        if count <= 1 or not canonical_order:
             return edges
 
         # Adjacency files are ordered by endpoints, while ANA exposes canonical row order.

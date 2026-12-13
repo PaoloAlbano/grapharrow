@@ -50,6 +50,7 @@ from grapharrow.domain.records import EdgeInput, EdgeRecord, NodeRecord
 from grapharrow.domain.snapshot import IdempotencyReceipt
 from grapharrow.repositories.catalog import deserialize_catalog, serialize_catalog
 from grapharrow.repositories.graph import (
+    ADJACENCY_BY_SOURCE_SCHEMA,
     EDGE_SCHEMA,
     NODE_RANGE_SIZE,
     NODE_SCHEMA,
@@ -69,7 +70,7 @@ from grapharrow.storage.delta_graph import (
     dataset_ref,
 )
 from grapharrow.storage.delta_inventory import inspect_delta_storage, plan_delta_retention
-from grapharrow.storage.delta_read_view import DeltaReadView
+from grapharrow.storage.delta_read_view import EDGE_ENDPOINT_STAT_COLUMNS, DeltaReadView
 from grapharrow.storage.delta_retention import MANAGED_DESCRIPTION, DeltaRetentionCoordinator
 from grapharrow.storage.models import (
     DeltaPinRecoveryResult,
@@ -219,6 +220,9 @@ class _ReadVersion:
             columns = ["path", "partition.kind", "num_records"]
             if "size_bytes" in actions.column_names:
                 columns.append("size_bytes")
+            columns.extend(
+                name for name in EDGE_ENDPOINT_STAT_COLUMNS if name in actions.column_names
+            )
             return actions.select(columns)
         except (DeltaError, pa.ArrowException, OSError) as exc:
             raise StorageError("Could not read the active Delta graph files.") from exc
@@ -262,8 +266,23 @@ class _ReadVersion:
     def edge_ranges(self) -> tuple[DeltaEdgeRange, ...]:
         if not self.head.edge_range_size or not self.head.edge_count:
             return ()
+        stats: dict[str, list[dict[str, Any]]] = {}
+        columns = ["partition.kind"]
+        columns.extend(
+            name for name in EDGE_ENDPOINT_STAT_COLUMNS if name in self.actions.column_names
+        )
+        for row in self.actions.select(columns).to_pylist():
+            kind = row["partition.kind"]
+            if kind.startswith("edges-"):
+                stats.setdefault(kind, []).append(row)
         return tuple(
-            DeltaEdgeRange(kind, files, self.head.edge_range_size)
+            DeltaEdgeRange(
+                kind,
+                files,
+                self.head.edge_range_size,
+                _endpoint_bounds(stats[kind], "src_id"),
+                _endpoint_bounds(stats[kind], "dst_id"),
+            )
             for kind, files in self.graph_files.items()
             if kind.startswith("edges-")
         )
@@ -319,6 +338,7 @@ class DeltaStorageBackend:
         self._graph = DeltaGraphStore(
             self._read_partition,
             edge_ranges=self._read_edge_ranges,
+            read_edge_partitions=self._read_edge_partitions,
             node_partitions=self._read_node_partitions,
             read_node_range=partial(self._read_partition, exact=True),
             snapshot_tables=snapshot_tables,
@@ -393,6 +413,25 @@ class DeltaStorageBackend:
 
     def pin_snapshot(self, snapshot_id: SnapshotId) -> AbstractContextManager[None]:
         return self._pin_read_snapshot(snapshot_id)
+
+    def _read_edge_partitions(
+        self, snapshot_id: SnapshotId, partitions: tuple[str, ...], predicate: object, limit: int
+    ) -> pa.Table:
+        with self.pin_snapshot(snapshot_id):
+            try:
+                table = self._read_table(snapshot_id)
+                dataset = (
+                    table.partitions_dataset(partitions)
+                    if isinstance(table, DeltaReadView)
+                    else table.to_pyarrow_dataset(
+                        file_pruning_predicate=[("kind", "in", list(partitions))]
+                    )
+                )
+                return dataset.head(
+                    limit, columns=ADJACENCY_BY_SOURCE_SCHEMA.names, filter=predicate
+                )
+            except (DeltaError, OSError, pa.ArrowException) as exc:
+                raise StorageError("Could not read the selected Delta edge partitions.") from exc
 
     @contextmanager
     def _pin_read_snapshot(
@@ -1613,6 +1652,13 @@ def _new_head(
         metadata_version,
         node_ranges,
     )
+
+
+def _endpoint_bounds(rows: list[dict[str, Any]], column: str) -> tuple[int, int] | None:
+    low, high = f"min.{column}", f"max.{column}"
+    if any(type(row.get(low)) is not int or type(row.get(high)) is not int for row in rows):
+        return None
+    return min(row[low] for row in rows), max(row[high] for row in rows)
 
 
 def _rows(table: pa.Table, kind: str) -> pa.Table:
