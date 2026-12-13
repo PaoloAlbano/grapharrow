@@ -29,6 +29,7 @@ from grapharrow.domain import (
     SnapshotManifest,
     VersionedCatalog,
 )
+from grapharrow.domain.records import EdgeInput
 from grapharrow.domain.scan import ScanPredicate
 from grapharrow.domain.snapshot import IdempotencyReceipt
 from grapharrow.repositories import (
@@ -607,13 +608,12 @@ class GraphStateUseCase:
         self, *, src_id: int, dst_id: int, rel_type: str, properties: dict[str, object]
     ) -> EdgeRecord:
         """Append one edge for callers that only need the new relationship."""
-        edge = self._storage_backend.try_append_edge(
+        appended = self._storage_backend.try_append_edges(((src_id, dst_id, rel_type, properties),))
+        if appended is not None:
+            return appended[0]
+        _, edge = self.create_edge(
             src_id=src_id, dst_id=dst_id, rel_type=rel_type, properties=properties
         )
-        if edge is None:
-            _, edge = self.create_edge(
-                src_id=src_id, dst_id=dst_id, rel_type=rel_type, properties=properties
-            )
         return edge
 
     @writer_locked
@@ -722,11 +722,16 @@ class GraphStateUseCase:
     def create_edges_batch(
         self,
         *,
-        edges_to_create: tuple[tuple[int, int, str, dict[str, object]], ...],
+        edges_to_create: tuple[EdgeInput, ...],
     ) -> tuple[GraphState, tuple[EdgeRecord, ...]]:
         """Append multiple edges in one published snapshot."""
 
         state = self.load_state()
+        return self._append_edge_batch(state, edges_to_create)
+
+    def _append_edge_batch(
+        self, state: GraphState, edges_to_create: tuple[EdgeInput, ...]
+    ) -> tuple[GraphState, tuple[EdgeRecord, ...]]:
         if not edges_to_create:
             return state, ()
 
@@ -749,6 +754,27 @@ class GraphStateUseCase:
         return next_state, tuple(new_edges)
 
     @writer_locked
+    def create_edge_records_bulk(
+        self,
+        *,
+        table: pa.Table,
+        source_key: tuple[str, str] | None = None,
+        target_key: tuple[str, str] | None = None,
+    ) -> tuple[EdgeRecord, ...]:
+        """Publish a bulk input for callers that only need the new relationships."""
+        if not table.num_rows or source_key is not None or target_key is not None:
+            _, edges = self.create_edges_bulk(
+                table=table, source_key=source_key, target_key=target_key
+            )
+            return edges
+        inputs = _bulk_edges_by_id(table)
+        appended = self._storage_backend.try_append_edges(inputs)
+        if appended is not None:
+            return appended
+        _, edges = self.create_edges_batch(edges_to_create=inputs)
+        return edges
+
+    @writer_locked
     def create_edges_bulk(
         self,
         *,
@@ -768,36 +794,36 @@ class GraphStateUseCase:
         if table.num_rows == 0:
             return state, ()
 
-        if (source_key is None) != (target_key is None):
+        if source_key is None and target_key is None:
+            inputs = _bulk_edges_by_id(
+                table,
+                rel_type_column=rel_type_column,
+                properties_column=properties_column,
+                src_id_column=src_id_column,
+                dst_id_column=dst_id_column,
+            )
+            return self._append_edge_batch(state, inputs)
+        if source_key is None or target_key is None:
             raise QueryError("source_key and target_key must be provided together.")
 
-        edges_to_create: list[tuple[int, int, str, dict[str, object]]] = []
+        edges_to_create: list[EdgeInput] = []
+        reserved_columns = {source_value_column, target_value_column, rel_type_column}
         for row in table.to_pylist():
             rel_type = _required_string_value(row, rel_type_column)
-            if source_key is None or target_key is None:
-                src_id = _required_int_value(row, src_id_column)
-                dst_id = _required_int_value(row, dst_id_column)
-                reserved_columns = {src_id_column, dst_id_column, rel_type_column}
-            else:
-                src_id = self._resolve_node_id(
-                    state.nodes,
-                    label=source_key[0],
-                    key=source_key[1],
-                    value=row.get(source_value_column),
-                    role="source",
-                )
-                dst_id = self._resolve_node_id(
-                    state.nodes,
-                    label=target_key[0],
-                    key=target_key[1],
-                    value=row.get(target_value_column),
-                    role="target",
-                )
-                reserved_columns = {
-                    source_value_column,
-                    target_value_column,
-                    rel_type_column,
-                }
+            src_id = self._resolve_node_id(
+                state.nodes,
+                label=source_key[0],
+                key=source_key[1],
+                value=row.get(source_value_column),
+                role="source",
+            )
+            dst_id = self._resolve_node_id(
+                state.nodes,
+                label=target_key[0],
+                key=target_key[1],
+                value=row.get(target_value_column),
+                role="target",
+            )
 
             properties = _bulk_properties_for_row(
                 row,
@@ -806,22 +832,7 @@ class GraphStateUseCase:
             )
             edges_to_create.append((src_id, dst_id, rel_type, properties))
 
-        new_edges = self._materialize_new_edges(
-            state=state,
-            edges_to_create=tuple(edges_to_create),
-        )
-        next_catalog = self._ensure_catalog(
-            state.catalog,
-            labels=(),
-            rel_types=tuple(edge.rel_type for edge in new_edges),
-        )
-        next_state = self._publish_graph(
-            previous_state=state,
-            catalog=next_catalog,
-            nodes=list(state.nodes),
-            edges=[*state.edges, *new_edges],
-        )
-        return next_state, tuple(new_edges)
+        return self._append_edge_batch(state, tuple(edges_to_create))
 
     @writer_locked
     def update_properties_batch(
@@ -1324,7 +1335,7 @@ class GraphStateUseCase:
         self,
         *,
         state: GraphState,
-        edges_to_create: tuple[tuple[int, int, str, dict[str, object]], ...],
+        edges_to_create: tuple[EdgeInput, ...],
     ) -> list[EdgeRecord]:
         """Allocate edge ids and validate a batch before it is appended to the snapshot."""
         new_edges: list[EdgeRecord] = []
@@ -1541,7 +1552,7 @@ class GraphTransactionUseCase:
     def create_edges_batch(
         self,
         *,
-        edges_to_create: tuple[tuple[int, int, str, dict[str, object]], ...],
+        edges_to_create: tuple[EdgeInput, ...],
     ) -> tuple[GraphState, tuple[EdgeRecord, ...]]:
         """Create multiple relationships inside the transaction-local state."""
 
@@ -2032,6 +2043,27 @@ def _bulk_properties_for_row(
             continue
         properties[key] = value
     return properties
+
+
+def _bulk_edges_by_id(
+    table: pa.Table,
+    *,
+    rel_type_column: str = "rel_type",
+    properties_column: str = "properties",
+    src_id_column: str = "src_id",
+    dst_id_column: str = "dst_id",
+) -> tuple[EdgeInput, ...]:
+    reserved_columns = {src_id_column, dst_id_column, rel_type_column}
+    inputs = []
+    for row in table.to_pylist():
+        rel_type = _required_string_value(row, rel_type_column)
+        src_id = _required_int_value(row, src_id_column)
+        dst_id = _required_int_value(row, dst_id_column)
+        properties = _bulk_properties_for_row(
+            row, properties_column=properties_column, reserved_columns=reserved_columns
+        )
+        inputs.append((src_id, dst_id, rel_type, properties))
+    return tuple(inputs)
 
 
 def _required_string_value(row: dict[str, Any], column: str) -> str:

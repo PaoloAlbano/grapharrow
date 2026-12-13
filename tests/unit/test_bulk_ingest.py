@@ -57,7 +57,9 @@ def test_session_add_nodes_bulk_supports_table_dataframe_and_pylist(tmp_path: Pa
     assert count.rows == ({"count": 4},)
 
 
-def test_session_add_edges_bulk_supports_internal_ids(tmp_path: Path) -> None:
+def test_session_add_edges_bulk_supports_internal_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     database = Database(tmp_path / "bulk-edges-by-id-db")
 
     with database.write_transaction() as session:
@@ -100,6 +102,16 @@ def test_session_add_edges_bulk_supports_internal_ids(tmp_path: Path) -> None:
         {"a.name": "Alice", "b.name": "Bob", "r.since": 2024},
         {"a.name": "Bob", "b.name": "Carol", "r.since": 2025},
     )
+
+    def fail() -> None:
+        pytest.fail("The embedded batch must not materialize the full graph")
+
+    monkeypatch.setattr(database._app.use_cases.graph, "load_state", fail)
+    with database.write_transaction() as session:
+        appended = session.add_edges_bulk(
+            [{"src_id": 3, "dst_id": 1, "rel_type": "KNOWS", "since": 2026}]
+        )
+    assert [edge["id"] for edge in appended] == [3]
 
 
 def test_session_add_edges_bulk_supports_business_keys(tmp_path: Path) -> None:

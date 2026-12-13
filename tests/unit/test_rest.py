@@ -920,8 +920,12 @@ def test_rest_bulk_endpoints_can_create_nodes_and_edges(tmp_path: Path) -> None:
     ]
 
 
-def test_rest_bulk_edges_support_internal_ids(tmp_path: Path) -> None:
-    client = TestClient(create_rest_app(tmp_path / "example-db"))
+def test_rest_bulk_edges_support_internal_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_rest_app(tmp_path / "example-db")
+    client = TestClient(app)
+    graph = app.state.grapharrow.use_cases.graph
 
     client.post(
         "/v1/nodes/bulk",
@@ -951,6 +955,25 @@ def test_rest_bulk_edges_support_internal_ids(tmp_path: Path) -> None:
             "properties": {"since": 2024},
         }
     ]
+
+    before = graph.capture_snapshot()
+
+    def fail() -> None:
+        pytest.fail("The REST batch must not materialize the full graph")
+
+    monkeypatch.setattr(graph, "load_state", fail)
+    rows = [
+        {"src_id": 2, "dst_id": 1, "rel_type": "KNOWS", "since": 2025},
+        {"src_id": 1, "dst_id": 7, "rel_type": "KNOWS", "since": 2026},
+    ]
+    invalid = client.post("/v1/edges/bulk", json={"rows": rows})
+    assert invalid.status_code == 404
+    assert graph.capture_snapshot() == before
+    rows[1]["dst_id"] = 2
+    appended = client.post("/v1/edges/bulk", json={"rows": rows})
+    assert appended.status_code == 201
+    assert [edge["id"] for edge in appended.json()["data"]["edges"]] == [2, 3]
+    assert graph.capture_snapshot().parent_snapshot_id == before.snapshot_id
 
 
 def test_rest_bulk_edges_require_both_reference_configs(tmp_path: Path) -> None:

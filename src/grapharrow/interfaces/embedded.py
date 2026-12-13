@@ -180,7 +180,7 @@ class Session:
             raise TransactionError("Edge creation requires a write transaction.")
 
         table = self.database._app.adapters.bulk_input.to_table(data)
-        _, edges = self.database._app.use_cases.graph.create_edges_bulk(
+        edges = self.database._app.use_cases.graph.create_edge_records_bulk(
             table=table,
             source_key=source_key,
             target_key=target_key,

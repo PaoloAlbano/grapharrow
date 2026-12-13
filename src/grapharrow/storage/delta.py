@@ -46,7 +46,7 @@ from grapharrow.domain import (
     SnapshotManifest,
     VersionedCatalog,
 )
-from grapharrow.domain.records import EdgeRecord, NodeRecord
+from grapharrow.domain.records import EdgeInput, EdgeRecord, NodeRecord
 from grapharrow.domain.snapshot import IdempotencyReceipt
 from grapharrow.repositories.catalog import deserialize_catalog, serialize_catalog
 from grapharrow.repositories.graph import (
@@ -1033,9 +1033,9 @@ class DeltaStorageBackend:
             with self.pin_snapshot(receipt.base.snapshot_id):
                 yield receipt.base
 
-    def try_append_edge(
-        self, *, src_id: int, dst_id: int, rel_type: str, properties: dict[str, object]
-    ) -> EdgeRecord | None:
+    def try_append_edges(
+        self, edges_to_create: tuple[EdgeInput, ...]
+    ) -> tuple[EdgeRecord, ...] | None:
         return None
 
     @contextmanager

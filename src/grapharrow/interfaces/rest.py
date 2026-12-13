@@ -316,7 +316,7 @@ def create_rest_app(
             table = read_arrow_body(payload, request.headers.get("Content-Type", ""))
             source = _arrow_endpoint_key(source_label, source_key)
             target = _arrow_endpoint_key(target_label, target_key)
-        _, edges = container.use_cases.graph.create_edges_bulk(
+        edges = container.use_cases.graph.create_edge_records_bulk(
             table=table,
             source_key=source,
             target_key=target,

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+EdgeInput = tuple[int, int, str, dict[str, object]]
+
 
 @dataclass(frozen=True, slots=True)
 class NodeRecord:

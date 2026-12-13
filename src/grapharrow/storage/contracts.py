@@ -23,7 +23,7 @@ from grapharrow.domain import (
     SnapshotManifest,
     VersionedCatalog,
 )
-from grapharrow.domain.records import EdgeRecord, NodeRecord
+from grapharrow.domain.records import EdgeInput, EdgeRecord, NodeRecord
 from grapharrow.domain.scan import ScanPredicate
 from grapharrow.domain.snapshot import IdempotencyReceipt
 from grapharrow.storage.models import (
@@ -275,10 +275,10 @@ class StorageBackend(Protocol):
         idempotency_receipt: IdempotencyReceipt | None = None,
     ) -> GraphState: ...
 
-    def try_append_edge(
-        self, *, src_id: int, dst_id: int, rel_type: str, properties: dict[str, object]
-    ) -> EdgeRecord | None:
-        """Publish a bounded append or return None for the general write path."""
+    def try_append_edges(
+        self, edges_to_create: tuple[EdgeInput, ...]
+    ) -> tuple[EdgeRecord, ...] | None:
+        """Publish a bounded batch or return None for the general write path."""
         ...
 
     def edit_edge_properties_by_id(

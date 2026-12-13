@@ -1,5 +1,6 @@
 """Exercise immutable canonical edge files through publication, recovery, and reads."""
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -220,6 +221,121 @@ def test_targeted_edge_append_can_open_a_new_adjacency_segment(
             {"edge_id": 1, "src_id": 1, "dst_id": 1},
             {"edge_id": 4, "src_id": 8193, "dst_id": 8192},
         ]
+    assert app.use_cases.admin.verify(verify_checksums=True).ok
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+def test_native_batch_writes_each_range_and_segment_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, distributed: bool
+) -> None:
+    app = build_application(tmp_path, settings=GraphArrowSettings(edge_parquet_range_size=3))
+    graph = app.use_cases.graph
+    graph.create_nodes_bulk(table=pa.table({"name": [None] * 8194}), default_labels=("N",))
+    graph.create_edges_bulk(
+        table=pa.table(
+            {"src_id": [1] * 5, "dst_id": [2] * 5, "rel_type": ["R", "S", "R", "S", "R"]}
+        )
+    )
+    before = graph.capture_snapshot()
+    sources = [1, 8193, 1, 8194, 8193, 1, 8194] if distributed else [1] * 7
+    targets = [8193, 2, 8194, 2, 8194, 2, 8193] if distributed else [2] * 7
+    types = ["S", "R", "S", "R", "R", "S", "R"]
+    table = pa.table({"src_id": sources, "dst_id": targets, "rel_type": types})
+    write = app.adapters.parquet.write_table
+    written: Counter[Path] = Counter()
+
+    def observe(rows: pa.Table, path: str | Path, **kwargs: Any) -> None:
+        written[Path(path)] += 1
+        write(rows, path, **kwargs)
+
+    def fail() -> None:
+        pytest.fail("A bounded batch must not materialize the full graph")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(graph, "load_state", fail)
+        patch.setattr(app.adapters.parquet, "write_table", observe)
+        appended = graph.create_edge_records_bulk(table=table)
+    after = graph.capture_snapshot()
+    assert after.snapshot_id.value == before.snapshot_id.value + 1
+    assert after.parent_snapshot_id == before.snapshot_id
+    assert after.nodes == before.nodes
+    assert after.edges[0] == before.edges[0]
+    assert [(file.min_key, file.max_key) for file in after.edges] == [
+        (1, 3),
+        (4, 6),
+        (7, 9),
+        (10, 12),
+    ]
+    assert [(edge.src_id, edge.dst_id, edge.rel_type) for edge in appended] == list(
+        zip(sources, targets, types, strict=True)
+    )
+    new_files = set()
+    for kind in ("edges", "edge_properties", "adjacency_by_source", "adjacency_by_dest"):
+        new_files.update(set(getattr(after, kind)) - set(getattr(before, kind)))
+    assert written == Counter({tmp_path / file.path: 1 for file in new_files})
+    for kind, column in (("adjacency_by_source", "src_id"), ("adjacency_by_dest", "dst_id")):
+        changed = set(getattr(after, kind)) - set(getattr(before, kind))
+        segment_keys = {(edge.rel_type, (getattr(edge, column) - 1) // 8192) for edge in appended}
+        assert len(changed) == len(segment_keys)
+    assert [edge.edge_id for edge in graph.load_state(snapshot=before).edges] == list(range(1, 6))
+    assert graph.load_state().edges[5:] == appended
+    assert app.use_cases.admin.verify(verify_checksums=True).ok
+
+
+def test_batch_schema_evolution_is_published_for_all_ranges(tmp_path: Path) -> None:
+    app = _database(tmp_path, width=2, edge_count=3)
+    graph = app.use_cases.graph
+    before = graph.capture_snapshot()
+    rows = pa.table(
+        {"src_id": [1, 1], "dst_id": [1, 1], "rel_type": ["R", "R"], "value": ["four", "five"]}
+    )
+    edges = graph.create_edge_records_bulk(table=rows)
+    after = graph.capture_snapshot()
+    assert after.parent_snapshot_id == before.snapshot_id
+    assert set(before.edge_properties).isdisjoint(after.edge_properties)
+    assert [edge.properties["value"] for edge in edges] == ["four", "five"]
+    assert graph.load_state().edges[-2:] == edges
+
+
+def test_native_batches_retry_atomically_and_allocate_disjoint_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _database(tmp_path, width=2, edge_count=1)
+    graph = app.use_cases.graph
+    before = graph.capture_snapshot()
+    barrier = Barrier(2)
+
+    def batch(value: int) -> pa.Table:
+        return pa.table(
+            {"src_id": [1] * 3, "dst_id": [1] * 3, "rel_type": ["R"] * 3, "value": [value] * 3}
+        )
+
+    def fail_publish(*args: Any, **kwargs: Any) -> None:
+        raise OSError("Simulated batch publication failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app.repositories.snapshot, "publish", fail_publish)
+        with pytest.raises(OSError, match="batch publication failure"):
+            graph.create_edge_records_bulk(table=batch(2))
+    assert graph.capture_snapshot() == before
+
+    def append(value: int) -> tuple[int, ...]:
+        writer = build_application(tmp_path).use_cases.graph
+        barrier.wait(timeout=10)
+        return tuple(edge.edge_id for edge in writer.create_edge_records_bulk(table=batch(value)))
+
+    def fail_load(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("A concurrent batch must use the targeted path")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(graph), "load_state", fail_load)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ids = sorted(pool.map(append, [2, 3]))
+    assert ids == [(2, 3, 4), (5, 6, 7)]
+    state = graph.load_state()
+    assert state.snapshot.snapshot_id.value == before.snapshot_id.value + 2
+    assert sorted(edge.properties["value"] for edge in state.edges) == [1, 2, 2, 2, 3, 3, 3]
+    assert graph.load_state(snapshot=before).edges == state.edges[:1]
     assert app.use_cases.admin.verify(verify_checksums=True).ok
 
 

@@ -21,8 +21,11 @@ def _ipc(table: pa.Table, media_type: str) -> bytes:
 
 
 @pytest.mark.parametrize("media_type", [ARROW_STREAM, ARROW_FILE])
-def test_arrow_bulk_ingest_and_query(tmp_path: Path, media_type: str) -> None:
-    client = TestClient(create_rest_app(tmp_path / "graph"))
+def test_arrow_bulk_ingest_and_query(
+    tmp_path: Path, media_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_rest_app(tmp_path / "graph")
+    client = TestClient(app)
     headers = {"Content-Type": media_type, "Accept": media_type}
     read = pa.ipc.open_stream if media_type == ARROW_STREAM else pa.ipc.open_file
 
@@ -68,6 +71,15 @@ def test_arrow_bulk_ingest_and_query(tmp_path: Path, media_type: str) -> None:
     assert client.post("/v1/query", json=payload).json()["data"]["rows"] == [
         {"name": "Ada", "since": 2024}
     ]
+
+    def fail() -> None:
+        pytest.fail("The Arrow batch must not materialize the full graph")
+
+    monkeypatch.setattr(app.state.grapharrow.use_cases.graph, "load_state", fail)
+    body = pa.table({"src_id": [2, 1], "dst_id": [1, 2], "rel_type": ["KNOWS", "KNOWS"]})
+    appended = client.post("/v1/edges/bulk", content=_ipc(body, media_type), headers=headers)
+    assert appended.status_code == 201, appended.text
+    assert read(appended.content).read_all()["id"].to_pylist() == [2, 3]
 
 
 def test_arrow_malformed_payload_cannot_publish(tmp_path: Path) -> None:

@@ -1,5 +1,6 @@
 """Verify publication and retained Native snapshots on RustFS."""
 
+import pyarrow as pa
 import pytest
 
 from grapharrow.app import build_application
@@ -43,3 +44,44 @@ def test_native_rustfs_readers_follow_commits_and_keep_previous_snapshots(
     assert graph.capture_snapshot().parent_snapshot_id == appended.snapshot_id
     assert list(reader.use_cases.cypher.execute(query).rows) == [{"name": "b"}]
     assert [row.edge_id for row in graph.load_state(snapshot=appended).edges] == [1, edge.edge_id]
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+def test_native_rustfs_publishes_one_snapshot_for_a_batch(
+    rustfs_database: tuple[str, GraphArrowSettings],
+    monkeypatch: pytest.MonkeyPatch,
+    distributed: bool,
+) -> None:
+    address, settings = rustfs_database
+    settings = settings.model_copy(
+        update={"storage_backend": "native", "edge_parquet_range_size": 2}
+    )
+    writer = build_application(address, settings=settings)
+    graph = writer.use_cases.graph
+    node_count = 8193 if distributed else 4
+    graph.create_nodes_bulk(table=pa.table({"value": [None] * node_count}), default_labels=("N",))
+    graph.create_edge_record(src_id=1, dst_id=2, rel_type="LINK", properties={})
+    reader = build_application(
+        address, settings=settings.model_copy(update={"storage_read_only": True})
+    ).use_cases.graph
+    before = reader.capture_snapshot()
+    sources = [1, node_count, 1] if distributed else [1, 1, 1]
+    targets = [node_count, 2, node_count]
+
+    def fail() -> None:
+        pytest.fail("The RustFS batch must not materialize the full graph")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(graph, "load_state", fail)
+        rows = pa.table({"src_id": sources, "dst_id": targets, "rel_type": ["LINK"] * 3})
+        edges = graph.create_edge_records_bulk(table=rows)
+    after = reader.capture_snapshot()
+    assert after.snapshot_id.value == before.snapshot_id.value + 1
+    assert after.parent_snapshot_id == before.snapshot_id
+    assert [file.row_count for file in after.edges] == [2, 2]
+    assert len(set(after.adjacency_by_source) - set(before.adjacency_by_source)) == (
+        2 if distributed else 1
+    )
+    assert [edge.edge_id for edge in reader.load_state(snapshot=before).edges] == [1]
+    assert reader.load_state().edges[1:] == edges
+    assert writer.use_cases.admin.verify(verify_checksums=True).ok

@@ -14,7 +14,7 @@ from grapharrow.adapters import FileSystemAdapter
 from grapharrow.adapters.writer import WriterLock, writer_locked
 from grapharrow.core.errors import WriteConflictError
 from grapharrow.domain import SnapshotId, SnapshotManifest, VersionedCatalog
-from grapharrow.domain.records import EdgeRecord, NodeRecord
+from grapharrow.domain.records import EdgeInput, EdgeRecord, NodeRecord
 from grapharrow.domain.snapshot import IdempotencyReceipt
 from grapharrow.repositories import CatalogRepository, GraphRepository, SnapshotRepository
 from grapharrow.storage.contracts import CatalogStore, GraphStore, SnapshotStore, StorageMaintenance
@@ -98,35 +98,37 @@ class NativeStorageBackend:
         return self._snapshot.idempotency_base(pointer, key_hash)
 
     @writer_locked
-    def try_append_edge(
-        self, *, src_id: int, dst_id: int, rel_type: str, properties: dict[str, object]
-    ) -> EdgeRecord | None:
+    def try_append_edges(
+        self, edges_to_create: tuple[EdgeInput, ...]
+    ) -> tuple[EdgeRecord, ...] | None:
+        if not edges_to_create:
+            return ()
         snapshot = self.capture_snapshot()
         catalog = self._catalog.load_for_snapshot(snapshot)
+        targets = {rel_type for _, _, rel_type, _ in edges_to_create}
+        known_types = {definition.name for definition in catalog.relationship_types}
         if (
-            not any(definition.name == rel_type for definition in catalog.relationship_types)
-            or catalog.constraints_for_owner(owner_kind="relationship_type", owner_name=rel_type)
+            not targets <= known_types
             or any(
-                not definition.nullable
-                for definition in catalog.properties_for_owner(
-                    owner_kind="relationship_type", owner_name=rel_type
-                )
+                rule.owner_kind == "relationship_type" and rule.owner_name in targets
+                for rule in catalog.constraints
+            )
+            or any(
+                definition.owner_kind == "relationship_type"
+                and definition.owner_name in targets
+                and not definition.nullable
+                for definition in catalog.properties
             )
         ):
             return None
         next_id = SnapshotId(snapshot.snapshot_id.value + 1)
-        append = self._graph.stage_edge_append(
-            snapshot,
-            snapshot_id=next_id,
-            src_id=src_id,
-            dst_id=dst_id,
-            rel_type=rel_type,
-            properties=properties,
+        append = self._graph.stage_edge_appends(
+            snapshot, snapshot_id=next_id, edges_to_create=edges_to_create
         )
         if append is None:
             return None
 
-        updated, edge = append
+        updated, edges = append
         manifest = replace(
             updated,
             snapshot_id=next_id,
@@ -136,7 +138,7 @@ class NativeStorageBackend:
             idempotency_receipt=None,
         )
         self._snapshot.publish(manifest, base=snapshot)
-        return edge
+        return edges
 
     @contextmanager
     def edit_edge_properties_by_id(
