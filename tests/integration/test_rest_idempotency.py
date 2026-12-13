@@ -21,6 +21,31 @@ QUERY = "CREATE (n:Retried {name: $name}) RETURN id(n) AS id,n.name AS name"
 HEADERS = {"Idempotency-Key": "create-once"}
 
 
+def test_match_create_with_idempotency_replays_without_appending_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_rest_app(tmp_path / "match-create")
+    client = TestClient(app)
+    graph = app.state.grapharrow.use_cases.graph
+    seeded = client.post("/v1/query", json={"query": "CREATE (:A)-[:LINK]->(:B), (:A), (:B)"})
+    assert seeded.status_code == 200
+
+    def fail(*args, **kwargs):
+        pytest.fail("Idempotent writes must use the transaction that publishes the receipt")
+
+    monkeypatch.setattr(graph, "append_edges", fail)
+    payload = {"query": "MATCH (a:A), (b:B) CREATE (a)-[:LINK]->(b) RETURN count(*) AS created"}
+    committed = client.post("/v1/query", json=payload, headers=HEADERS)
+    assert committed.status_code == 200
+    assert committed.json()["data"]["rows"] == [{"created": 4}]
+    head = graph.capture_snapshot()
+    replay = client.post("/v1/query", json=payload, headers=HEADERS)
+    assert replay.status_code == 200
+    assert replay.content == committed.content
+    assert graph.capture_snapshot() == head
+    assert sum(file.row_count for file in head.edges) == 5
+
+
 @pytest.mark.parametrize("backend", ["local", "s3"])
 def test_retry_after_lost_response_replays_the_committed_write(
     backend: str, tmp_path: Path, request: pytest.FixtureRequest

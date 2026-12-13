@@ -275,10 +275,13 @@ class StorageBackend(Protocol):
         idempotency_receipt: IdempotencyReceipt | None = None,
     ) -> GraphState: ...
 
-    def try_append_edges(
-        self, edges_to_create: tuple[EdgeInput, ...]
-    ) -> tuple[EdgeRecord, ...] | None:
-        """Publish a bounded batch or return None for the general write path."""
+    def append_edges(
+        self, edges_to_create: tuple[EdgeInput, ...], *, base: SnapshotManifest | None = None
+    ) -> AbstractContextManager[tuple[EdgeRecord, ...] | None]:
+        """Publish a staged batch from the given base on successful context exit.
+
+        Yield None when the backend requires the general write path.
+        """
         ...
 
     def edit_edge_properties_by_id(

@@ -155,6 +155,15 @@ class GraphStateUseCase:
         """Serialize a complete database mutation with other coordinated writers."""
         return self._writer.hold()
 
+    @property
+    def storage_backend_name(self) -> str:
+        return self._storage_backend.name
+
+    def append_edges(
+        self, edges_to_create: tuple[EdgeInput, ...], *, base: SnapshotManifest | None = None
+    ) -> AbstractContextManager[tuple[EdgeRecord, ...] | None]:
+        return self._storage_backend.append_edges(edges_to_create, base=base)
+
     def ensure_writable(self) -> None:
         if self.read_only:
             raise ReadOnlyError("This GraphArrow process serves a read-only database.")
@@ -608,9 +617,9 @@ class GraphStateUseCase:
         self, *, src_id: int, dst_id: int, rel_type: str, properties: dict[str, object]
     ) -> EdgeRecord:
         """Append one edge for callers that only need the new relationship."""
-        appended = self._storage_backend.try_append_edges(((src_id, dst_id, rel_type, properties),))
-        if appended is not None:
-            return appended[0]
+        with self.append_edges(((src_id, dst_id, rel_type, properties),)) as appended:
+            if appended is not None:
+                return appended[0]
         _, edge = self.create_edge(
             src_id=src_id, dst_id=dst_id, rel_type=rel_type, properties=properties
         )
@@ -768,9 +777,9 @@ class GraphStateUseCase:
             )
             return edges
         inputs = _bulk_edges_by_id(table)
-        appended = self._storage_backend.try_append_edges(inputs)
-        if appended is not None:
-            return appended
+        with self.append_edges(inputs) as appended:
+            if appended is not None:
+                return appended
         _, edges = self.create_edges_batch(edges_to_create=inputs)
         return edges
 

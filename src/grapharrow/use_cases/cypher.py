@@ -849,6 +849,10 @@ class CypherQueryUseCase:
                             result = try_point_set(self, compiled, idempotency=idempotency)
                             if result is not None:
                                 return result
+                        elif isinstance(compiled, CompiledMatchCreateQuery) and idempotency is None:
+                            result = self._try_native_match_create(compiled)
+                            if result is not None:
+                                return result
                         return self._execute_write(
                             lambda executor: executor._execute_compiled(compiled),
                             idempotency=idempotency,
@@ -870,13 +874,14 @@ class CypherQueryUseCase:
         run: Callable[[CypherQueryUseCase], QueryResult],
         *,
         idempotency: _IdempotentWrite | None = None,
+        base_snapshot: SnapshotManifest | None = None,
     ) -> QueryResult:
         graph = self._graph_service
         try:
             if isinstance(graph, GraphTransactionUseCase):
                 with graph.statement():
                     return run(self)
-            base = idempotency.base if idempotency is not None else None
+            base = idempotency.base if idempotency is not None else base_snapshot
             with (
                 graph.writer_lock(),
                 GraphTransactionUseCase(graph, base_snapshot=base) as transaction,
@@ -2171,9 +2176,55 @@ class CypherQueryUseCase:
         selected = rows.filter(pc.is_in(values, value_set=ordered[column]))
         return selected if selected.num_rows <= rows.num_rows // 2 else rows
 
+    def _try_native_match_create(self, query: CompiledMatchCreateQuery) -> QueryResult | None:
+        """Append relationships between bound nodes against the pinned MATCH snapshot."""
+        graph = self._graph_service
+        if (
+            not isinstance(graph, GraphStateUseCase)
+            or graph.storage_backend_name != "native"
+            or any(
+                not pattern.left_bound or not pattern.right_bound
+                for pattern in query.create_patterns
+            )
+        ):
+            return None
+
+        include_edges = _match_requires_edges(query.match_patterns, query.where_predicate)
+        try:
+            with graph.writer_lock():
+                with graph.borrow_tabular_state(include_edges=include_edges) as state:
+                    matched_rows = self._match_rows(
+                        query.match_patterns,
+                        query.where_predicate,
+                        return_items=query.return_items,
+                        order_by=query.order_by,
+                        extra_required_fields=_required_fields_for_create_bound_variables(
+                            query.create_patterns
+                        ),
+                        state=state,
+                    )
+                    if not matched_rows.num_rows:
+                        return self._match_create_result(query, matched_rows)
+
+                    base = state.snapshot
+                    edges = _materialize_create_edges_from_matches(
+                        matched_rows, query.create_patterns
+                    )
+                    with graph.append_edges(edges, base=base) as staged:
+                        if staged is not None:
+                            return self._match_create_result(query, matched_rows)
+
+                return self._execute_write(
+                    lambda executor: executor._publish_match_create(query, matched_rows),
+                    base_snapshot=base,
+                )
+        except SchemaError as error:
+            raise QueryError(
+                str(error), category="ConstraintVerificationFailed", detail="ConstraintViolation"
+            ) from error
+
     def _execute_match_create(self, query: CompiledMatchCreateQuery) -> QueryResult:
         """Execute this query shape and return the result needed by the caller."""
-        state = self._graph_service.load_state()
         matched_rows = self._match_rows(
             query.match_patterns,
             query.where_predicate,
@@ -2183,7 +2234,12 @@ class CypherQueryUseCase:
                 query.create_patterns
             ),
         )
+        return self._publish_match_create(query, matched_rows)
 
+    def _publish_match_create(
+        self, query: CompiledMatchCreateQuery, matched_rows: pa.Table
+    ) -> QueryResult:
+        state = self._graph_service.load_state()
         new_nodes, new_edges, node_bindings = _materialize_match_create_records_from_matches(
             state,
             matched_rows,
@@ -2208,9 +2264,14 @@ class CypherQueryUseCase:
                 requested_fields=_requested_fields_for_variable(required_fields, variable),
                 context="CREATE node",
             )
+        return self._match_create_result(query, result_rows)
+
+    def _match_create_result(self, query: CompiledMatchCreateQuery, rows: pa.Table) -> QueryResult:
+        if not query.return_items:
+            return QueryResult(columns=(), rows=())
         return self._finalize_table_query_result(
             query.return_items,
-            result_rows,
+            rows,
             distinct=query.distinct,
             order_by=query.order_by,
             skip=query.skip,
@@ -9534,7 +9595,7 @@ def _required_fields_for_create_bound_variables(
             variables.append(pattern.left_variable)
         if pattern.right_bound:
             variables.append(pattern.right_variable)
-    return _required_fields_for_entity_variables(variables)
+    return {variable: {_NODE_ID_FIELD} for variable in variables}
 
 
 def _merge_required_fields(

@@ -97,13 +97,26 @@ class NativeStorageBackend:
             pointer = self._snapshot.load_current_pointer()
         return self._snapshot.idempotency_base(pointer, key_hash)
 
-    @writer_locked
-    def try_append_edges(
-        self, edges_to_create: tuple[EdgeInput, ...]
-    ) -> tuple[EdgeRecord, ...] | None:
+    @contextmanager
+    def append_edges(
+        self, edges_to_create: tuple[EdgeInput, ...], *, base: SnapshotManifest | None = None
+    ) -> Generator[tuple[EdgeRecord, ...] | None, None, None]:
         if not edges_to_create:
-            return ()
-        snapshot = self.capture_snapshot()
+            yield ()
+            return
+        with self.writer.hold():
+            snapshot = self.capture_snapshot() if base is None else base
+            staged = self._stage_edge_appends(snapshot, edges_to_create)
+            if staged is None:
+                yield None
+                return
+            manifest, edges = staged
+            yield edges
+            self._snapshot.publish(manifest, base=snapshot)
+
+    def _stage_edge_appends(
+        self, snapshot: SnapshotManifest, edges_to_create: tuple[EdgeInput, ...]
+    ) -> tuple[SnapshotManifest, tuple[EdgeRecord, ...]] | None:
         catalog = self._catalog.load_for_snapshot(snapshot)
         targets = {rel_type for _, _, rel_type, _ in edges_to_create}
         known_types = {definition.name for definition in catalog.relationship_types}
@@ -137,8 +150,7 @@ class NativeStorageBackend:
             created_at=_utc_now(),
             idempotency_receipt=None,
         )
-        self._snapshot.publish(manifest, base=snapshot)
-        return edges
+        return manifest, edges
 
     @contextmanager
     def edit_edge_properties_by_id(

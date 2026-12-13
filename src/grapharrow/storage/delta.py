@@ -1033,10 +1033,10 @@ class DeltaStorageBackend:
             with self.pin_snapshot(receipt.base.snapshot_id):
                 yield receipt.base
 
-    def try_append_edges(
-        self, edges_to_create: tuple[EdgeInput, ...]
-    ) -> tuple[EdgeRecord, ...] | None:
-        return None
+    def append_edges(
+        self, edges_to_create: tuple[EdgeInput, ...], *, base: SnapshotManifest | None = None
+    ) -> AbstractContextManager[tuple[EdgeRecord, ...] | None]:
+        return nullcontext(None)
 
     @contextmanager
     def edit_edge_properties_by_id(

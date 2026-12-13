@@ -5,6 +5,7 @@ import pytest
 
 from grapharrow.app import build_application
 from grapharrow.config import GraphArrowSettings
+from grapharrow.use_cases import GraphTransactionUseCase
 
 pytestmark = [pytest.mark.integration, pytest.mark.rustfs]
 
@@ -85,3 +86,34 @@ def test_native_rustfs_publishes_one_snapshot_for_a_batch(
     assert [edge.edge_id for edge in reader.load_state(snapshot=before).edges] == [1]
     assert reader.load_state().edges[1:] == edges
     assert writer.use_cases.admin.verify(verify_checksums=True).ok
+
+
+def test_native_rustfs_match_create_publishes_one_snapshot(
+    rustfs_database: tuple[str, GraphArrowSettings],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    address, settings = rustfs_database
+    settings = settings.model_copy(
+        update={"storage_backend": "native", "edge_parquet_range_size": 2}
+    )
+    writer = build_application(address, settings=settings)
+    writer.use_cases.cypher.execute("CREATE (:A)-[:LINK]->(:B), (:A), (:B)")
+    reader = build_application(
+        address, settings=settings.model_copy(update={"storage_read_only": True})
+    ).use_cases.graph
+    before = reader.capture_snapshot()
+
+    def fail(*args, **kwargs):
+        pytest.fail("The RustFS batch must not open a full graph transaction")
+
+    monkeypatch.setattr(GraphTransactionUseCase, "__init__", fail)
+    result = writer.use_cases.cypher.execute(
+        "MATCH (a:A), (b:B) CREATE (a)-[:LINK]->(b) RETURN count(*) AS created"
+    )
+    after = reader.capture_snapshot()
+    assert result.rows == ({"created": 4},)
+    assert after.snapshot_id.value == before.snapshot_id.value + 1
+    assert after.parent_snapshot_id == before.snapshot_id
+    assert [file.row_count for file in after.edges] == [2, 2, 1]
+    assert [edge.edge_id for edge in reader.load_state(snapshot=before).edges] == [1]
+    assert [edge.edge_id for edge in reader.load_state().edges] == [1, 2, 3, 4, 5]
