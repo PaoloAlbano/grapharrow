@@ -409,6 +409,10 @@ class DeltaGraphStore:
             and not any(_name(file) == f"`{rel_type}`" for file in files)
         )
 
+    @staticmethod
+    def relationship_type_counts(snapshot: SnapshotManifest) -> dict[str, int]:
+        return {_name(file): file.row_count for file in snapshot.adjacency_by_source}
+
     def load_adjacency_by_source_table(
         self, files: tuple[DatasetFile, ...], *, predicates: tuple[ScanPredicate, ...] = ()
     ) -> pa.Table:

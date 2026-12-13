@@ -561,6 +561,16 @@ class GraphRepository:
         names = {_adjacency_rel_type_from_file(file) for file in files}
         return None not in names and rel_type in names and f"`{rel_type}`" not in names
 
+    @staticmethod
+    def relationship_type_counts(snapshot: SnapshotManifest) -> dict[str, int] | None:
+        counts: Counter[str] = Counter()
+        for file in snapshot.adjacency_by_source:
+            parts = PurePosixPath(file.path).parts
+            if len(parts) != 5 or parts[:3] != ("derived", "adjacency", "by_source"):
+                return None
+            counts[parts[3]] += file.row_count
+        return dict(counts)
+
     def has_relationship_type(self, snapshot: SnapshotManifest, rel_type: str) -> bool:
         """Check observed types without decoding edge payloads or retaining the topology."""
         with closing(

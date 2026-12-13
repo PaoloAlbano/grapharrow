@@ -470,6 +470,18 @@ class GraphStateUseCase:
         """Use a derived read only when the manifest accounts for every edge."""
         return self._graph_store.has_complete_adjacency(snapshot, rel_type, incoming=incoming)
 
+    def count_snapshot_relationships(
+        self, snapshot: SnapshotManifest, rel_type: str | None
+    ) -> int | None:
+        """Use per-type counts only when the manifest accounts for all relationships."""
+        total = sum(file.row_count for file in snapshot.edges)
+        if rel_type is None or total == 0:
+            return total
+        counts = self._graph_store.relationship_type_counts(snapshot)
+        if counts is None or sum(counts.values()) != total or f"`{rel_type}`" in counts:
+            return None
+        return counts.get(rel_type, 0)
+
     @writer_locked
     def create_node(
         self,

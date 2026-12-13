@@ -1345,6 +1345,11 @@ class CypherQueryUseCase:
         """Execute this query shape and return the result needed by the caller."""
         from grapharrow.use_cases.cypher_entity_projection import try_entity_projection
 
+        planner_enabled = _cypher_planner_enabled()
+        if planner_enabled:
+            counted = self._try_snapshot_count(query, state)
+            if counted is not None:
+                return counted
         deferred = try_entity_projection(self, query, state)
         if deferred is not None:
             return deferred
@@ -1354,7 +1359,7 @@ class CypherQueryUseCase:
 
         logical_plan = None
         terminal_projection = None
-        if _cypher_planner_enabled() and not _predicate_has_exists_pattern(query.where_predicate):
+        if planner_enabled and not _predicate_has_exists_pattern(query.where_predicate):
             scan_query = query
             if (
                 query.limit is not None
@@ -1425,6 +1430,70 @@ class CypherQueryUseCase:
             limit=query.limit,
             arrow=arrow,
         )
+
+    def _try_snapshot_count(
+        self, query: CompiledMatchQuery, state: GraphTabularState | None
+    ) -> QueryResult | None:
+        """Count an unconstrained scan whose rows are all represented in the manifest."""
+        graph = self._graph_service
+        if (
+            not isinstance(graph, GraphStateUseCase)
+            or len(query.patterns) != 1
+            or query.where_predicate is not None
+            or query.distinct
+            or query.order_by is not None
+            or not query.return_items
+        ):
+            return None
+
+        pattern = query.patterns[0]
+        variables = _pattern_variables(pattern)
+        if len(set(variables)) != len(variables) or any(
+            item.aggregate != "count"
+            or item.aggregate_distinct
+            or item.aggregate_transform is not None
+            or item.scalar_expression is not None
+            or item.field is not None
+            or (not item.count_all and item.variable not in variables)
+            for item in query.return_items
+        ):
+            return None
+
+        rel_type = None
+        if isinstance(pattern, NodePattern):
+            if pattern.labels or pattern.properties:
+                return None
+        else:
+            if len(pattern.steps) != 1 or pattern.capture_relationships:
+                return None
+            step = pattern.steps[0]
+            if (
+                step.direction not in ("outgoing", "incoming")
+                or step.variable_length
+                or step.min_hops != 1
+                or step.max_hops != 1
+                or step.exclude_self_loops
+                or len(step.rel_type_alternatives) > 1
+                or step.properties
+                or pattern.start.labels
+                or pattern.start.properties
+                or step.node.labels
+                or step.node.properties
+            ):
+                return None
+            rel_type = step.rel_type
+
+        snapshot = state.snapshot if state is not None else graph.capture_snapshot()
+        total = (
+            sum(file.row_count for file in snapshot.nodes)
+            if isinstance(pattern, NodePattern)
+            else graph.count_snapshot_relationships(snapshot, rel_type)
+        )
+        if total is None:
+            return None
+        columns = tuple(item.expression for item in query.return_items)
+        rows = () if query.skip or query.limit == 0 else (dict.fromkeys(columns, total),)
+        return QueryResult(columns=columns, rows=rows)
 
     def _try_execute_grouped_traversal_aggregate(
         self, plan: AggregateCountPlan, query: CompiledMatchQuery

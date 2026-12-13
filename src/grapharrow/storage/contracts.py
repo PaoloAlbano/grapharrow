@@ -144,6 +144,11 @@ class GraphStore(Protocol):
         snapshot: SnapshotManifest, rel_type: str, *, incoming: bool
     ) -> bool: ...
 
+    @staticmethod
+    def relationship_type_counts(snapshot: SnapshotManifest) -> dict[str, int] | None:
+        """Return the manifest's per-type adjacency counts when names can be resolved."""
+        ...
+
     def load_adjacency_by_source_table(
         self, files: tuple[DatasetFile, ...], *, predicates: tuple[ScanPredicate, ...] = ()
     ) -> pa.Table: ...
