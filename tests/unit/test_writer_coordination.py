@@ -128,13 +128,18 @@ def test_edge_appends_retry_and_preserve_a_pinned_snapshot(
     _, target = graph.create_node(labels=("Person",), properties={"name": "Bob"})
 
     def create_edge(application: GraphArrowApplication, value: int) -> int:
-        _, edge = application.use_cases.graph.create_edge(
+        edge = application.use_cases.graph.create_edge_record(
             src_id=source.node_id, dst_id=target.node_id, rel_type="KNOWS", properties={"v": value}
         )
         return edge.edge_id
 
     first = create_edge(app, 0)
     start = Barrier(2)
+
+    def fail_full_graph(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Concurrent appends must use the targeted path")
+
+    monkeypatch.setattr(type(graph), "create_edge", fail_full_graph)
 
     def append(value: int) -> int:
         writer = build_application(root)

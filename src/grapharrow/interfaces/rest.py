@@ -624,13 +624,12 @@ def _create_edge_from_request(
     if using_ids:
         if payload.src_id is None or payload.dst_id is None:
             raise QueryError("Both src_id and dst_id are required when using node ids.")
-        _, edge = container.use_cases.graph.create_edge(
+        return container.use_cases.graph.create_edge_record(
             src_id=payload.src_id,
             dst_id=payload.dst_id,
             rel_type=payload.rel_type,
             properties=dict(payload.properties),
         )
-        return edge
     if using_refs:
         if payload.source_ref is None or payload.target_ref is None:
             raise QueryError(

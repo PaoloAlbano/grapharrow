@@ -10,6 +10,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.rustfs]
 
 def test_native_rustfs_readers_follow_commits_and_keep_previous_snapshots(
     rustfs_database: tuple[str, GraphArrowSettings],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     address, settings = rustfs_database
     settings = settings.model_copy(update={"storage_backend": "native"})
@@ -25,7 +26,14 @@ def test_native_rustfs_readers_follow_commits_and_keep_previous_snapshots(
     query = "MATCH (:Probe {name:'a'})-[:LINK]->(neighbor:Probe) RETURN neighbor.name AS name"
     assert list(reader.use_cases.cypher.execute(query).rows) == [{"name": "b"}]
 
-    _, edge = writer.use_cases.graph.create_edge(src_id=1, dst_id=3, rel_type="LINK", properties={})
+    def fail() -> None:
+        pytest.fail("The RustFS append must not materialize the full graph")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(writer.use_cases.graph, "load_state", fail)
+        edge = writer.use_cases.graph.create_edge_record(
+            src_id=1, dst_id=3, rel_type="LINK", properties={}
+        )
     appended = graph.capture_snapshot()
     assert appended.parent_snapshot_id == before.snapshot_id
     assert sorted(row["name"] for row in reader.use_cases.cypher.execute(query).rows) == ["b", "c"]

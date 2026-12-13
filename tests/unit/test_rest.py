@@ -818,6 +818,38 @@ def test_rest_imperative_endpoints_can_create_nodes_edges_and_triples(tmp_path: 
     ]
 
 
+def test_rest_appends_one_edge_without_loading_the_graph(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_rest_app(tmp_path / "ranged")
+    container = app.state.grapharrow
+    graph = container.use_cases.graph
+    container.use_cases.cypher.execute(
+        "CREATE (a:Person {name:'a'})-[:KNOWS {since:2024}]->(:Person {name:'b'}), "
+        "(:Person {name:'c'})"
+    )
+    before = graph.capture_snapshot()
+    client = TestClient(app)
+
+    def fail() -> None:
+        pytest.fail("The REST append must not materialize the full graph")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(graph, "load_state", fail)
+        missing = client.post("/v1/edges", json={"src_id": 1, "dst_id": 4, "rel_type": "KNOWS"})
+        assert missing.status_code == 404
+        assert graph.capture_snapshot() == before
+        response = client.post("/v1/edges", json={"src_id": 1, "dst_id": 3, "rel_type": "KNOWS"})
+        assert response.status_code == 201
+
+    after = graph.capture_snapshot()
+    assert after.parent_snapshot_id == before.snapshot_id
+    assert after.nodes == before.nodes
+    assert [edge.edge_id for edge in graph.load_state(snapshot=before).edges] == [1]
+    assert [edge.dst_id for edge in graph.load_state().edges] == [2, 3]
+    assert container.use_cases.admin.verify(verify_checksums=True).ok
+
+
 def test_rest_bulk_endpoints_can_create_nodes_and_edges(tmp_path: Path) -> None:
     client = TestClient(create_rest_app(tmp_path / "example-db"))
 

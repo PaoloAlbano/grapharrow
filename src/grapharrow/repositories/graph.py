@@ -19,6 +19,7 @@ import pyarrow.compute as pc  # type: ignore[import-untyped]
 from grapharrow.adapters import FileSystemAdapter, ParquetAdapter, PyArrowTabularAdapter
 from grapharrow.adapters.checksum import sha256_file as _compute_sha256
 from grapharrow.core import DatabaseLayout, property_codec
+from grapharrow.core.errors import NotFoundError
 from grapharrow.domain import DatasetFile, SnapshotId, SnapshotManifest
 from grapharrow.domain.records import EdgeRecord as EdgeRecord
 from grapharrow.domain.records import NodeRecord as NodeRecord
@@ -141,6 +142,152 @@ class GraphRepository:
         self._parquet = parquet_adapter or ParquetAdapter()
         self._tabular = tabular_adapter or PyArrowTabularAdapter()
         self._edge_parquet_range_size = edge_parquet_range_size
+
+    def stage_edge_append(
+        self,
+        snapshot: SnapshotManifest,
+        *,
+        snapshot_id: SnapshotId,
+        src_id: int,
+        dst_id: int,
+        rel_type: str,
+        properties: dict[str, object],
+    ) -> tuple[SnapshotManifest, EdgeRecord] | None:
+        """Stage a canonical range, property range and two adjacency segments."""
+        layout = _edge_range_layout(snapshot.edges)
+        node_ranges = _node_range_files(snapshot.nodes)
+        if (
+            layout is None
+            or not node_ranges
+            or not self._adjacency_segment_nodes
+            or not self._incremental_adjacency
+            or type(src_id) is not int
+            or type(dst_id) is not int
+            or not (1 <= src_id < 2**63 and 1 <= dst_id < 2**63)
+        ):
+            return None
+
+        width, edge_ranges = layout
+        last_bucket = max(edge_ranges)
+        last_range = edge_ranges[last_bucket]
+        if (
+            last_range.max_key is None
+            or last_range.max_key >= 2**63 - 1
+            or not _has_edge_range_bounds(edge_ranges, width)
+        ):
+            return None
+        edge = EdgeRecord(last_range.max_key + 1, rel_type, src_id, dst_id, properties)
+        bucket = (edge.edge_id - 1) // width
+        target_type = {rel_type}
+        source_blocks = self._previous_adjacency_blocks(snapshot.adjacency_by_source, target_type)
+        dest_blocks = self._previous_adjacency_blocks(snapshot.adjacency_by_dest, target_type)
+        if not source_blocks or not dest_blocks:
+            return None
+
+        projections = tuple(
+            file
+            for file in snapshot.edge_properties
+            if _rel_type_from_edge_property_file(file) == rel_type
+        )
+        indexed = sum(file.row_count for file in projections)
+        if (
+            not indexed
+            or indexed != sum(file.row_count for file in source_blocks.values())
+            or indexed != sum(file.row_count for file in dest_blocks.values())
+        ):
+            return None
+        self._check_append_endpoints(node_ranges, src_id, dst_id)
+        projection = self._prepare_edge_append_projection(projections, edge, width, bucket)
+        if projection is None:
+            return None
+        property_file, property_rows, property_directory = projection
+
+        row = _edges_table([edge])
+        if (previous := edge_ranges.get(bucket)) is not None:
+            rows = pa.concat_tables([self.load_edge_table((previous,)), row])
+        else:
+            rows = row
+        filename = f"snapshot-{snapshot_id.value:06d}-{uuid4().hex}.parquet"
+        edge_ranges[bucket] = self._write_edge_file(
+            rows, (f"range-{width}", f"{bucket:020d}", filename)
+        )
+        projected = self._write_edge_property_table(
+            property_rows, (rel_type, property_directory, f"{bucket:020d}", filename)
+        )
+        edge_properties = [file for file in snapshot.edge_properties if file != property_file]
+        edge_properties.append(projected)
+
+        endpoints = row.select([*ADJACENCY_BY_SOURCE_SCHEMA.names, "rel_type"])
+        by_source = self._append_adjacency_segments(
+            snapshot.adjacency_by_source, source_blocks, endpoints, filename, "src_id", rel_type
+        )
+        by_dest = self._append_adjacency_segments(
+            snapshot.adjacency_by_dest, dest_blocks, endpoints, filename, "dst_id", rel_type
+        )
+        return replace(
+            snapshot,
+            edges=tuple(edge_ranges[index] for index in sorted(edge_ranges)),
+            edge_properties=tuple(sorted(edge_properties, key=lambda file: file.path)),
+            adjacency_by_source=by_source,
+            adjacency_by_dest=by_dest,
+        ), edge
+
+    def _prepare_edge_append_projection(
+        self, files: tuple[DatasetFile, ...], edge: EdgeRecord, width: int, bucket: int
+    ) -> tuple[DatasetFile | None, pa.Table, str] | None:
+        if not all(_edge_property_file_matches_layout(file, width) for file in files):
+            return None
+        by_bucket = {PurePosixPath(file.path).parent: file for file in files}
+        directories = {path.parent for path in by_bucket}
+        if len(by_bucket) != len(files) or len(directories) != 1:
+            return None
+        directory = next(iter(directories))
+        previous = by_bucket.get(directory / f"{bucket:020d}")
+        if previous is None:
+            schema = self._parquet.read_dataset_schema([self._absolute_location(files[0].path)])
+            rows = schema.empty_table()
+        else:
+            rows = self._parquet.read_table(self._absolute_location(previous.path))
+            schema = rows.schema
+        if not _keeps_edge_projection_schema(edge, schema):
+            return None
+        row = _edge_property_table([edge], schema)
+        return previous, pa.concat_tables([rows, row]), directory.name
+
+    def _check_append_endpoints(
+        self, files: dict[int, DatasetFile], src_id: int, dst_id: int
+    ) -> None:
+        ids = tuple(sorted({src_id, dst_id}))
+        buckets = {(node_id - 1) // NODE_RANGE_SIZE for node_id in ids}
+        paths = [
+            self._absolute_location(files[bucket].path) for bucket in buckets if bucket in files
+        ]
+        rows = self._parquet.read_dataset_table(
+            paths,
+            schema=NODE_SCHEMA,
+            columns=["node_id"],
+            predicates=(ScanPredicate("node_id", "in", ids),),
+        )
+        found = set(rows["node_id"].to_pylist())
+        if src_id not in found:
+            raise NotFoundError(f"Source node does not exist: {src_id}")
+        if dst_id not in found:
+            raise NotFoundError(f"Target node does not exist: {dst_id}")
+
+    def _append_adjacency_segments(
+        self,
+        files: tuple[DatasetFile, ...],
+        blocks: dict[tuple[str, int], DatasetFile],
+        added: pa.Table,
+        filename: str,
+        column: str,
+        rel_type: str,
+    ) -> tuple[DatasetFile, ...]:
+        retained = [file for file in files if _adjacency_rel_type_from_file(file) != rel_type]
+        updated = self._patch_adjacency_blocks(
+            blocks, added.slice(0, 0), added, filename, column, {rel_type}
+        )
+        return _ordered_adjacency_files({"retained": retained}, updated)
 
     def prepare_edge_property_patch(
         self,
@@ -1253,6 +1400,15 @@ def _edge_range_layout(files: tuple[DatasetFile, ...]) -> tuple[int, dict[int, D
     return (width, buckets) if width else None
 
 
+def _has_edge_range_bounds(files: dict[int, DatasetFile], width: int) -> bool:
+    return all(
+        file.min_key is not None
+        and file.max_key is not None
+        and bucket * width < file.min_key <= file.max_key <= (bucket + 1) * width
+        for bucket, file in files.items()
+    )
+
+
 def _edge_ranges(table: pa.Table, width: int) -> Generator[tuple[int, pa.Table], None, None]:
     """Slice canonical rows by stable, one-based edge ID ranges."""
     yield from _id_ranges(table, "edge_id", width)
@@ -1521,6 +1677,22 @@ def _edge_property_schema(records: list[EdgeRecord]) -> pa.Schema:
         else:
             fields.append(pa.field(name, pa.string(), metadata={"grapharrow.encoding": "json"}))
     return pa.schema(fields)
+
+
+def _keeps_edge_projection_schema(edge: EdgeRecord, schema: pa.Schema) -> bool:
+    """Adding a record may widen the observed schema across every range of its type."""
+    for field in list(_edge_property_schema([edge]))[len(_EDGE_ENDPOINT_FIELDS) :]:
+        index = schema.get_field_index(field.name)
+        if index < 0:
+            return False
+        previous = schema.field(index)
+        if (
+            not pa.types.is_null(field.type)
+            and (previous.metadata or {}).get(b"grapharrow.encoding") != b"json"
+            and not previous.equals(field, check_metadata=True)
+        ):
+            return False
+    return True
 
 
 def _edge_property_table(records: list[EdgeRecord], schema: pa.Schema) -> pa.Table:

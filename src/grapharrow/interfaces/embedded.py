@@ -152,7 +152,7 @@ class Session:
                 "The bootstrap imperative edge API currently requires integer node ids."
             )
 
-        _, edge = self.database._app.use_cases.graph.create_edge(
+        edge = self.database._app.use_cases.graph.create_edge_record(
             src_id=src,
             dst_id=dst,
             rel_type=rel_type,

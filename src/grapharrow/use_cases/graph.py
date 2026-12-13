@@ -603,6 +603,20 @@ class GraphStateUseCase:
         return next_state, left_node, edge, right_node
 
     @writer_locked
+    def create_edge_record(
+        self, *, src_id: int, dst_id: int, rel_type: str, properties: dict[str, object]
+    ) -> EdgeRecord:
+        """Append one edge for callers that only need the new relationship."""
+        edge = self._storage_backend.try_append_edge(
+            src_id=src_id, dst_id=dst_id, rel_type=rel_type, properties=properties
+        )
+        if edge is None:
+            _, edge = self.create_edge(
+                src_id=src_id, dst_id=dst_id, rel_type=rel_type, properties=properties
+            )
+        return edge
+
+    @writer_locked
     def create_edge(
         self,
         *,

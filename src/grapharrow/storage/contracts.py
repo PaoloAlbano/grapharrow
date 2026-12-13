@@ -274,6 +274,13 @@ class StorageBackend(Protocol):
         edge_table: pa.Table | None = None,
         idempotency_receipt: IdempotencyReceipt | None = None,
     ) -> GraphState: ...
+
+    def try_append_edge(
+        self, *, src_id: int, dst_id: int, rel_type: str, properties: dict[str, object]
+    ) -> EdgeRecord | None:
+        """Publish a bounded append or return None for the general write path."""
+        ...
+
     def edit_edge_properties_by_id(
         self,
         *,

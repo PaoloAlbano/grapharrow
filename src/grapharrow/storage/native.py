@@ -97,6 +97,47 @@ class NativeStorageBackend:
             pointer = self._snapshot.load_current_pointer()
         return self._snapshot.idempotency_base(pointer, key_hash)
 
+    @writer_locked
+    def try_append_edge(
+        self, *, src_id: int, dst_id: int, rel_type: str, properties: dict[str, object]
+    ) -> EdgeRecord | None:
+        snapshot = self.capture_snapshot()
+        catalog = self._catalog.load_for_snapshot(snapshot)
+        if (
+            not any(definition.name == rel_type for definition in catalog.relationship_types)
+            or catalog.constraints_for_owner(owner_kind="relationship_type", owner_name=rel_type)
+            or any(
+                not definition.nullable
+                for definition in catalog.properties_for_owner(
+                    owner_kind="relationship_type", owner_name=rel_type
+                )
+            )
+        ):
+            return None
+        next_id = SnapshotId(snapshot.snapshot_id.value + 1)
+        append = self._graph.stage_edge_append(
+            snapshot,
+            snapshot_id=next_id,
+            src_id=src_id,
+            dst_id=dst_id,
+            rel_type=rel_type,
+            properties=properties,
+        )
+        if append is None:
+            return None
+
+        updated, edge = append
+        manifest = replace(
+            updated,
+            snapshot_id=next_id,
+            parent_snapshot_id=snapshot.snapshot_id,
+            commit_txid=next_id.value,
+            created_at=_utc_now(),
+            idempotency_receipt=None,
+        )
+        self._snapshot.publish(manifest, base=snapshot)
+        return edge
+
     @contextmanager
     def edit_edge_properties_by_id(
         self,

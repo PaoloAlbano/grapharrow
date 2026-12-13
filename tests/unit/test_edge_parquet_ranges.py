@@ -51,9 +51,16 @@ def test_compact_uses_default_ranges_for_a_single_file_database(tmp_path: Path) 
     application = _database(root, width=0)
     assert len(Path(application.repositories.snapshot.load_manifest().edges[0].path).parts) == 3
 
+    graph = application.use_cases.graph
+    edge = graph.create_edge_record(src_id=1, dst_id=1, rel_type="R", properties={"value": 8})
+    assert edge.edge_id == 8
+    append = graph.capture_snapshot()
+    assert len(append.edges) == 1
+    assert len(Path(append.edges[0].path).parts) == 3
+
     compacted = build_application(root).use_cases.admin.compact()
     assert Path(compacted.edges[0].path).parts[:3] == ("data", "edges", "range-32768")
-    assert compacted.edges[0].row_count == 7
+    assert compacted.edges[0].row_count == 8
 
 
 def test_compact_converts_legacy_edges_and_set_reuses_untouched_ranges(tmp_path: Path) -> None:
@@ -118,25 +125,36 @@ def test_compact_converts_legacy_edges_and_set_reuses_untouched_ranges(tmp_path:
     assert compacting.use_cases.admin.verify(verify_checksums=True).ok
 
 
-def test_edge_ranges_survive_tail_growth_and_removal_of_all_edges(tmp_path: Path) -> None:
+def test_edge_ranges_survive_tail_growth_and_removal_of_all_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = tmp_path / "growth"
     application = _database(root, width=2, edge_count=3)
     initial = application.repositories.snapshot.load_manifest()
     writer = build_application(root)
     graph = writer.use_cases.graph
     node_id = graph.load_state().nodes[0].node_id
-    filled, _ = graph.create_edge(src_id=node_id, dst_id=node_id, rel_type="R", properties={})
-    grown, _ = graph.create_edge(src_id=node_id, dst_id=node_id, rel_type="R", properties={})
-    assert filled.snapshot.edges[0] == initial.edges[0]
-    assert filled.snapshot.edges[1] != initial.edges[1]
-    assert grown.snapshot.edges[:2] == filled.snapshot.edges
-    assert [(file.min_key, file.max_key) for file in grown.snapshot.edges] == [
+
+    def fail() -> None:
+        pytest.fail("A bounded append must not materialize the full graph")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(graph, "load_state", fail)
+        graph.create_edge_record(src_id=node_id, dst_id=node_id, rel_type="R", properties={})
+        filled = graph.capture_snapshot()
+        graph.create_edge_record(src_id=node_id, dst_id=node_id, rel_type="R", properties={})
+        grown = graph.capture_snapshot()
+    assert filled.edges[0] == initial.edges[0]
+    assert filled.edges[1] != initial.edges[1]
+    assert grown.edges[:2] == filled.edges
+    assert grown.edge_properties[:2] == filled.edge_properties
+    assert [(file.min_key, file.max_key) for file in grown.edges] == [
         (1, 2),
         (3, 4),
         (5, 5),
     ]
     fewer = graph.delete_entities_batch(node_ids=(), edge_ids=(3, 4))
-    assert fewer.snapshot.edges == (grown.snapshot.edges[0], grown.snapshot.edges[2])
+    assert fewer.snapshot.edges == (grown.edges[0], grown.edges[2])
     empty = graph.delete_entities_batch(node_ids=(), edge_ids=(1, 2, 5))
     assert len(empty.snapshot.edges) == 1
     assert empty.snapshot.edges[0].row_count == 0
@@ -149,6 +167,60 @@ def test_edge_ranges_survive_tail_growth_and_removal_of_all_edges(tmp_path: Path
     )
     assert Path(again.snapshot.edges[0].path).parts[:3] == ("data", "edges", "range-2")
     assert default_writer.use_cases.admin.verify(verify_checksums=True).ok
+
+
+@pytest.mark.parametrize("properties", [{"value": "mixed"}, {"new": 1}, {"new": None}])
+def test_edge_append_can_widen_projections_across_existing_ranges(
+    tmp_path: Path, properties: dict[str, object]
+) -> None:
+    app = _database(tmp_path, width=2, edge_count=3)
+    graph = app.use_cases.graph
+    before = graph.capture_snapshot()
+    edge = graph.create_edge_record(src_id=1, dst_id=1, rel_type="R", properties=properties)
+    after = graph.capture_snapshot()
+    assert set(before.edge_properties).isdisjoint(after.edge_properties)
+    first, second = [
+        app.adapters.parquet.read_table(tmp_path / f.path) for f in after.edge_properties
+    ]
+    assert first.schema.equals(second.schema, check_metadata=True)
+    assert graph.load_state().edges[-1] == edge
+    assert edge.properties == properties
+
+
+def test_targeted_edge_append_can_open_a_new_adjacency_segment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = build_application(tmp_path, settings=GraphArrowSettings(edge_parquet_range_size=2))
+    graph = app.use_cases.graph
+    graph.create_nodes_bulk(table=pa.table({"name": [None] * 8193}), default_labels=("N",))
+    graph.create_edge_record(src_id=1, dst_id=1, rel_type="R", properties={})
+    graph.create_edge_record(src_id=1, dst_id=1, rel_type="OTHER", properties={})
+    graph.create_edge_record(src_id=1, dst_id=1, rel_type="OTHER", properties={})
+    before = graph.capture_snapshot()
+
+    def fail() -> None:
+        pytest.fail("A new segment and projection must not require the full graph")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(graph, "load_state", fail)
+        edge = graph.create_edge_record(src_id=8193, dst_id=8192, rel_type="R", properties={})
+    after = graph.capture_snapshot()
+    assert edge.edge_id == 4
+    assert set(before.adjacency_by_source) < set(after.adjacency_by_source)
+    assert set(before.edge_properties) < set(after.edge_properties)
+    assert after.edges[0] == before.edges[0]
+    repo = app.repositories.graph
+    for incoming in (False, True):
+        files = after.adjacency_by_dest if incoming else after.adjacency_by_source
+        matching = repo.adjacency_files(files, rel_type="R")
+        loader = (
+            repo.load_adjacency_by_dest_table if incoming else repo.load_adjacency_by_source_table
+        )
+        assert loader(matching).to_pylist() == [
+            {"edge_id": 1, "src_id": 1, "dst_id": 1},
+            {"edge_id": 4, "src_id": 8193, "dst_id": 8192},
+        ]
+    assert app.use_cases.admin.verify(verify_checksums=True).ok
 
 
 def test_edge_property_ranges_reuse_files_and_share_one_schema(tmp_path: Path) -> None:

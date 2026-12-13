@@ -1033,6 +1033,11 @@ class DeltaStorageBackend:
             with self.pin_snapshot(receipt.base.snapshot_id):
                 yield receipt.base
 
+    def try_append_edge(
+        self, *, src_id: int, dst_id: int, rel_type: str, properties: dict[str, object]
+    ) -> EdgeRecord | None:
+        return None
+
     @contextmanager
     def edit_edge_properties_by_id(
         self,
