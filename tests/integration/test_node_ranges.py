@@ -11,6 +11,7 @@ import pytest
 
 from grapharrow.app import build_application
 from grapharrow.config import GraphArrowSettings
+from grapharrow.core.temporal import Instant
 from grapharrow.domain.records import NodeRecord
 from grapharrow.repositories.graph import NODE_RANGE_SIZE
 
@@ -149,9 +150,9 @@ def test_delta_reuses_compatible_label_ranges_and_preserves_global_types(
     builds = []
     load_range = store._load_node_property_range
 
-    def observe(ref, partition):
+    def observe(ref, partition, canonical):
         builds.append(partition)
-        return load_range(ref, partition)
+        return load_range(ref, partition, canonical)
 
     monkeypatch.setattr(store, "_load_node_property_range", observe)
     previous = graph.load_node_property_table(snapshot=before, label="Person")
@@ -178,6 +179,97 @@ def test_delta_reuses_compatible_label_ranges_and_preserves_global_types(
     assert actual.equals(reference, check_metadata=True)
     assert actual["rank"].to_pylist() == [1.0, 3.5]
     assert actual.schema.field("rank").metadata == {b"grapharrow.encoding": b"lossy"}
+
+
+@pytest.mark.parametrize("cache_enabled", [False, True])
+@pytest.mark.parametrize("indexed", [False, True])
+def test_delta_cold_match_projects_properties_from_the_borrowed_nodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache_enabled: bool, indexed: bool
+) -> None:
+    pytest.importorskip("deltalake")
+    from grapharrow.storage import delta_graph
+
+    path = tmp_path / "graph"
+    settings = GraphArrowSettings(
+        storage_backend="delta",
+        snapshot_table_cache_max_bytes=64 * 1024 * 1024 if cache_enabled else 0,
+        property_index_max_bytes=1,
+    )
+    writer = build_application(path, settings=settings)
+    graph = writer.use_cases.graph
+    high = NODE_RANGE_SIZE + 1
+    graph.publish_records(
+        previous_state=graph.load_state(),
+        new_nodes=(
+            NodeRecord(1, ("Person", "Secondary"), {"rank": 3}),
+            NodeRecord(2, ("Other",), {"rank": 3}),
+            NodeRecord(high, ("Person",), {"rank": 4}),
+        ),
+        new_edges=(),
+    )
+    if indexed:
+        writer.use_cases.indexes.create_index(
+            name="person_rank",
+            kind="range",
+            owner_kind="label",
+            owner_name="Person",
+            property_names=("rank",),
+        )
+    reader = build_application(path, settings=settings)
+    store = reader.repositories.graph
+    assert isinstance(store, delta_graph.DeltaGraphStore)
+    load_partition = store._read_partition
+    load_projection = store.load_node_property_projection
+    reads = []
+    projections = []
+
+    def read(snapshot_id, partition, columns, expression):
+        if partition.startswith("nodes"):
+            reads.append(partition)
+        return load_partition(snapshot_id, partition, columns, expression)
+
+    def fail(*args, **kwargs):
+        pytest.fail("The borrowed Arrow nodes already contain the projected properties")
+
+    def project(files, *, label):
+        projections.append(label)
+        return load_projection(files, label=label)
+
+    monkeypatch.setattr(store, "_read_partition", read)
+    monkeypatch.setattr(store, "_read_node_range", fail)
+    monkeypatch.setattr(store, "load_node_property_projection", project)
+    monkeypatch.setattr(delta_graph, "node_records_from_table", fail)
+    result = reader.use_cases.cypher.execute(
+        "MATCH (a:Person {rank:$rank}), (b:Person {rank:4}) "
+        "RETURN id(a) AS source, id(b) AS target",
+        {"rank": 3},
+    )
+    assert result.rows == ({"source": 1, "target": high},)
+    assert projections == ["Person"]
+    assert reads == ["nodes"] * (1 if cache_enabled else 2)
+
+
+def test_delta_direct_node_projection_preserves_property_encodings() -> None:
+    pytest.importorskip("deltalake")
+    from grapharrow.repositories.graph import _node_property_table, _nodes_table
+    from grapharrow.storage.delta_graph import _project_node_properties
+
+    records = [
+        NodeRecord(
+            1,
+            ("Person",),
+            {
+                "node_id": "user property",
+                "rank": 1,
+                "mixed": 2**65,
+                "date": Instant("date"),
+                "null": None,
+            },
+        ),
+        NodeRecord(2, ("Person",), {"rank": 1.5, "mixed": "text", "flag": True}),
+    ]
+    result = _project_node_properties(_nodes_table(records))
+    assert result.equals(_node_property_table(records), check_metadata=True)
 
 
 def test_delta_converts_an_unsplit_node_partition_without_changing_history(tmp_path: Path) -> None:

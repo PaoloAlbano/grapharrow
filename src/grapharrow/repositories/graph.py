@@ -129,6 +129,8 @@ class GraphRepository:
     _adjacency_segment_nodes = _ADJACENCY_SEGMENT_NODES
     _incremental_adjacency = True
 
+    node_property_scans_materialized = False
+
     def __init__(
         self,
         layout: DatabaseLayout,
@@ -1657,10 +1659,18 @@ def _edges_table(records: list[EdgeRecord]) -> pa.Table:
 
 def _node_property_table(records: list[NodeRecord]) -> pa.Table:
     """Build the per-label property-columnar table used by the Arrow-first read path."""
-    property_names = sorted({key for record in records for key in record.properties})
-    columns: dict[str, pa.Array] = {
-        "node_id": pa.array([record.node_id for record in records], type=pa.int64()),
-    }
+    return _node_property_columns(
+        pa.array([record.node_id for record in records], type=pa.int64()),
+        [record.properties for record in records],
+    )
+
+
+def _node_property_columns(
+    node_ids: pa.Array | pa.ChunkedArray, properties: list[dict[str, object]]
+) -> pa.Table:
+    """Encode node properties without constructing node records or copying their IDs."""
+    property_names = sorted({key for row in properties for key in row})
+    columns = [node_ids]
     fields = [
         pa.field(
             "node_id",
@@ -1673,9 +1683,9 @@ def _node_property_table(records: list[NodeRecord]) -> pa.Table:
     for property_name in property_names:
         if property_name == "node_id":
             continue
-        values = [record.properties.get(property_name) for record in records]
+        values = [row.get(property_name) for row in properties]
         array = _property_column_array(values)
-        columns[property_name] = array
+        columns.append(array)
         types = {type(value) for value in values if value is not None}
         encoding = "native" if len(types) <= 1 and types <= {str, bool, int, float} else "json"
         if types and types <= {int, float} and len(types) > 1:
@@ -1683,7 +1693,7 @@ def _node_property_table(records: list[NodeRecord]) -> pa.Table:
         fields.append(
             pa.field(property_name, array.type, metadata={"grapharrow.encoding": encoding})
         )
-    return pa.Table.from_arrays(list(columns.values()), schema=pa.schema(fields))
+    return pa.Table.from_arrays(columns, schema=pa.schema(fields))
 
 
 _EDGE_ENDPOINT_FIELDS = ("edge_id", "src_id", "dst_id")

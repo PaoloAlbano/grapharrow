@@ -8,7 +8,7 @@ import math
 import os
 import re
 from collections.abc import Callable, Generator, Iterable, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
@@ -1100,6 +1100,7 @@ class CypherQueryUseCase:
         cache: dict[tuple[str, tuple[str, ...] | None, str], pa.Table] = {}
         prepared: dict[str, NodePropertyScan] = {}
         schemas: dict[str, pa.Schema] = {}
+        materialized = graph.node_property_scans_materialized
 
         def schema(label: str) -> pa.Schema:
             if label not in schemas:
@@ -1122,6 +1123,8 @@ class CypherQueryUseCase:
             cache_key = (label, tuple(columns) if columns is not None else None, repr(predicates))
             table = cache.get(cache_key)
             if table is None:
+                if materialized:
+                    schema(label)
                 table = _load_property_table_with_column_fallback(
                     lambda selected_columns: (
                         prepared[label](selected_columns, predicates)
@@ -1152,11 +1155,21 @@ class CypherQueryUseCase:
             return table
 
         def lookup(label: str, equalities: dict[str, object]) -> pa.Table | None:
+            label = _cypher_name(label)
+
+            def load_for_index() -> pa.Table:
+                schema(label)
+                scan = prepared.get(label)
+                if scan is not None:
+                    return scan(None, ())
+                return graph.load_node_property_table(snapshot=state.snapshot, label=label)
+
             table = graph.lookup_node_property_table(
                 snapshot=state.snapshot,
                 catalog=state.catalog,
-                label=_cypher_name(label),
+                label=label,
                 equalities=equalities,
+                load_table=load_for_index if materialized else None,
             )
             return _normalize_property_table_schema(table) if table is not None else None
 
@@ -2896,45 +2909,52 @@ class CypherQueryUseCase:
         state: GraphTabularState | None = None,
     ) -> pa.Table:
         """Produce binding rows for this pattern against the current graph state."""
+        lease: AbstractContextManager[GraphTabularState]
         if state is None:
-            state = self._graph_service.load_tabular_state(
-                include_edges=_match_requires_edges(patterns, where_predicate)
+            graph = self._graph_service
+            include_edges = _match_requires_edges(patterns, where_predicate)
+            if isinstance(graph, GraphStateUseCase) and graph.node_property_scans_materialized:
+                lease = graph.borrow_tabular_state(include_edges=include_edges)
+            else:
+                lease = nullcontext(graph.load_tabular_state(include_edges=include_edges))
+        else:
+            lease = nullcontext(state)
+        with lease as state:
+            adjacency_loader = self._adjacency_loader_for_state(state)
+            node_property_loader = self._node_property_loader_for_state(state)
+            edge_property_loader = self._edge_property_loader_for_state(state)
+            pushed_patterns, residual_predicate = _push_down_match_where_predicate(
+                patterns,
+                where_predicate,
             )
-        adjacency_loader = self._adjacency_loader_for_state(state)
-        node_property_loader = self._node_property_loader_for_state(state)
-        edge_property_loader = self._edge_property_loader_for_state(state)
-        pushed_patterns, residual_predicate = _push_down_match_where_predicate(
-            patterns,
-            where_predicate,
-        )
-        required_fields = _required_fields_for_match(
-            pushed_patterns,
-            residual_predicate,
-            return_items=return_items,
-            order_by=order_by,
-        )
-        if extra_required_fields is not None:
-            _merge_required_fields(required_fields, extra_required_fields)
-        return _apply_where_predicate_table(
-            _match_patterns_table(
-                state.node_table,
-                state.edge_table,
+            required_fields = _required_fields_for_match(
                 pushed_patterns,
-                self._tabular,
-                required_fields=required_fields,
+                residual_predicate,
+                return_items=return_items,
+                order_by=order_by,
+            )
+            if extra_required_fields is not None:
+                _merge_required_fields(required_fields, extra_required_fields)
+            return _apply_where_predicate_table(
+                _match_patterns_table(
+                    state.node_table,
+                    state.edge_table,
+                    pushed_patterns,
+                    self._tabular,
+                    required_fields=required_fields,
+                    adjacency_by_source_loader=adjacency_loader,
+                    node_property_loader=node_property_loader,
+                    edge_property_loader=edge_property_loader,
+                    where_pushdown_predicate=residual_predicate,
+                ),
+                residual_predicate,
+                nodes=state.node_table,
+                edges=state.edge_table,
+                tabular=self._tabular,
                 adjacency_by_source_loader=adjacency_loader,
                 node_property_loader=node_property_loader,
                 edge_property_loader=edge_property_loader,
-                where_pushdown_predicate=residual_predicate,
-            ),
-            residual_predicate,
-            nodes=state.node_table,
-            edges=state.edge_table,
-            tabular=self._tabular,
-            adjacency_by_source_loader=adjacency_loader,
-            node_property_loader=node_property_loader,
-            edge_property_loader=edge_property_loader,
-        )
+            )
 
     def _finalize_table_query_result(
         self,

@@ -101,6 +101,11 @@ class SnapshotStore(Protocol):
 class GraphStore(Protocol):
     """GraphStore operations used by storage clients."""
 
+    @property
+    def node_property_scans_materialized(self) -> bool:
+        """Whether filtering starts from an in-memory label projection."""
+        ...
+
     def node_cache_files(self, files: tuple[DatasetFile, ...]) -> tuple[DatasetFile, ...]:
         """Identify immutable node data or one label projection for caching."""
         ...

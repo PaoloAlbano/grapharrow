@@ -65,6 +65,7 @@ from grapharrow.storage.delta_graph import (
     DeltaEdgeRange,
     DeltaGraphStore,
     _edge_partition,
+    _node_partition,
     dataset_ref,
 )
 from grapharrow.storage.delta_inventory import inspect_delta_storage, plan_delta_retention
@@ -1798,11 +1799,6 @@ def _node_partitions(table: pa.Table) -> dict[str, pa.Table]:
         _node_partition(bucket): rows
         for bucket, rows in _id_ranges(table, "node_id", NODE_RANGE_SIZE)
     }
-
-
-def _node_partition(bucket: int) -> str:
-    # Keep the original partition name for the first range.
-    return "nodes" if bucket == 0 else f"nodes-{bucket:020d}"
 
 
 def _changed_edge_partitions(

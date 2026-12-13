@@ -29,10 +29,12 @@ from grapharrow.repositories.graph import (
     EDGE_SCHEMA,
     EDGE_TOPOLOGY_SCHEMA,
     NODE_LABEL_SCHEMA,
+    NODE_RANGE_SIZE,
     NODE_SCHEMA,
     _edge_property_schema,
     _edge_property_table,
-    _node_property_table,
+    _id_ranges,
+    _node_property_columns,
     edge_records_from_table,
     node_records_from_table,
 )
@@ -69,6 +71,11 @@ def _edge_partition(bucket: int) -> str:
     return f"edges-{bucket:020d}"
 
 
+def _node_partition(bucket: int) -> str:
+    # Keep the original partition name for the first range.
+    return "nodes" if bucket == 0 else f"nodes-{bucket:020d}"
+
+
 def _contains_endpoint(table: pa.Table, column: str, node_ids: tuple[int, ...]) -> bool:
     values = table[column].chunk(0).values.to_numpy(zero_copy_only=True)
     for node_id in node_ids:
@@ -87,6 +94,8 @@ class DeltaEdgeRange:
 
 class DeltaGraphStore:
     """Read canonical rows and derive projections from that same captured version."""
+
+    node_property_scans_materialized = True
 
     def __init__(
         self,
@@ -375,11 +384,7 @@ class DeltaGraphStore:
     ) -> pa.Table:
         read = self._read_node_range if partition is not None else self._read_partition
         nodes = read(_snapshot_id(file), partition or "nodes", columns, None)
-        labels = nodes["labels"]
-        indices = pc.list_parent_indices(labels.combine_chunks())
-        matches = pc.equal(pc.list_flatten(labels), _name(file))
-        positions = pc.unique(indices.filter(matches))
-        return nodes.take(positions).sort_by([("node_id", "ascending")])
+        return _select_node_label(nodes, _name(file))
 
     def load_node_label_table(self, files: tuple[DatasetFile, ...]) -> pa.Table:
         tables = [
@@ -455,9 +460,22 @@ class DeltaGraphStore:
         if not selected:
             return pa.table({})
         ref = selected[0]
+        canonical = None
         if self._snapshot_tables.max_bytes:
             partitions = self._node_partitions(_snapshot_id(ref))
+            active_files = tuple(file for files in partitions.values() for file in files)
+            canonical = self._snapshot_tables.project_cached(
+                ("nodes", active_files), NODE_SCHEMA.names
+            )
             if len(partitions) > 1:
+                cached_ranges = (
+                    {
+                        _node_partition(bucket): rows
+                        for bucket, rows in _id_ranges(canonical, "node_id", NODE_RANGE_SIZE)
+                    }
+                    if canonical is not None
+                    else {}
+                )
                 try:
                     with ExitStack() as leases:
                         ranges = [
@@ -467,7 +485,12 @@ class DeltaGraphStore:
                                         "node_range_properties",
                                         _label_projection_files(files, label),
                                     ),
-                                    partial(self._load_node_property_range, ref, partition),
+                                    partial(
+                                        self._load_node_property_range,
+                                        ref,
+                                        partition,
+                                        cached_ranges.get(partition),
+                                    ),
                                 )
                             )
                             for partition, files in partitions.items()
@@ -479,12 +502,22 @@ class DeltaGraphStore:
                     # The whole-label encoder can preserve values that require
                     # a different type when observed across all partitions.
                     pass
-        nodes = self._nodes_for_label(ref, NODE_SCHEMA.names)
-        return _node_property_table(node_records_from_table(nodes))
+        nodes = (
+            self._nodes_for_label(ref, NODE_SCHEMA.names)
+            if canonical is None
+            else _select_node_label(canonical, label)
+        )
+        return _project_node_properties(nodes)
 
-    def _load_node_property_range(self, ref: DatasetFile, partition: str) -> pa.Table:
-        nodes = self._nodes_for_label(ref, NODE_SCHEMA.names, partition)
-        return _node_property_table(node_records_from_table(nodes))
+    def _load_node_property_range(
+        self, ref: DatasetFile, partition: str, canonical: pa.Table | None
+    ) -> pa.Table:
+        nodes = (
+            self._nodes_for_label(ref, NODE_SCHEMA.names, partition)
+            if canonical is None
+            else _select_node_label(canonical, _name(ref))
+        )
+        return _project_node_properties(nodes)
 
     def load_node_property_table(
         self,
@@ -522,9 +555,9 @@ class DeltaGraphStore:
 
     def prepare_node_property_scan(
         self, files: tuple[DatasetFile, ...], *, label: str
-    ) -> tuple[pa.Schema, NodePropertyScan]:
+    ) -> tuple[pa.Schema, NodePropertyScan | None]:
         table = self.load_node_property_table(files, label=label)
-        return table.schema, partial(self._select, table)
+        return table.schema, partial(self._select, table) if table.num_columns else None
 
     def load_edge_property_table(
         self,
@@ -611,6 +644,22 @@ def _label_projection_files(files: tuple[DatasetFile, ...], label: str) -> tuple
     return tuple(
         DatasetFile(f"{item.path}#{suffix}", item.row_count, "node_properties") for item in files
     )
+
+
+def _select_node_label(nodes: pa.Table, label: str) -> pa.Table:
+    labels = nodes["labels"].combine_chunks()
+    indices = pc.list_parent_indices(labels)
+    matches = pc.equal(pc.list_flatten(labels), label)
+    positions = pc.unique(indices.filter(matches))
+    return nodes.take(positions).sort_by([("node_id", "ascending")])
+
+
+def _project_node_properties(nodes: pa.Table) -> pa.Table:
+    properties = [
+        property_codec.loads_property_map(payload)
+        for payload in nodes["properties_json"].to_pylist()
+    ]
+    return _node_property_columns(nodes["node_id"], properties)
 
 
 def _combine_node_property_ranges(ranges: list[pa.Table]) -> pa.Table | None:

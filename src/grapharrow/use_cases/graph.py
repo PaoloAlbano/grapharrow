@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
@@ -355,6 +355,10 @@ class GraphStateUseCase:
             partial(self._graph_store.load_node_property_projection, files, label=label),
         )
 
+    @property
+    def node_property_scans_materialized(self) -> bool:
+        return self._graph_store.node_property_scans_materialized
+
     def lookup_node_property_table(
         self,
         *,
@@ -363,8 +367,17 @@ class GraphStateUseCase:
         label: str,
         equalities: dict[str, object],
         table: pa.Table | None = None,
+        load_table: Callable[[], pa.Table] | None = None,
     ) -> pa.Table | None:
         """Use a declared single-property equality index, or let the caller scan."""
+
+        def load() -> pa.Table:
+            if table is not None:
+                return table
+            if load_table is not None:
+                return load_table()
+            return self.load_node_property_table(snapshot=snapshot, label=label)
+
         for index in catalog.indexes:
             if (
                 index.owner_kind != "label"
@@ -378,16 +391,7 @@ class GraphStateUseCase:
             if prop not in equalities:
                 continue
             files = self._graph_store.node_property_files(snapshot.node_properties, label=label)
-            selected = self.property_indexes.lookup(
-                files,
-                prop,
-                equalities[prop],
-                lambda: (
-                    table
-                    if table is not None
-                    else self.load_node_property_table(snapshot=snapshot, label=label)
-                ),
-            )
+            selected = self.property_indexes.lookup(files, prop, equalities[prop], load)
             if selected is not None:
                 return selected
         return None
