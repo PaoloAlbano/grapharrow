@@ -15,7 +15,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 FINAL_VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 STABLE_TAG = re.compile(rf"v({FINAL_VERSION})")
-DEVELOPMENT_VERSION = re.compile(rf"{FINAL_VERSION}\.dev[1-9][0-9]*")
+DEVELOPMENT_VERSION = re.compile(rf"({FINAL_VERSION})\.dev([1-9][0-9]*)")
 NIGHTLY_TAG = re.compile(r"nightly-([a-f0-9]{40})")
 
 
@@ -34,6 +34,16 @@ def release_metadata(tag: str, repository: str) -> dict[str, str]:
     if match is None:
         raise ValueError(f"Expected a canonical release tag vX.Y.Z, got {tag!r}")
     return publication_metadata(match[1], repository, prerelease=False)
+
+
+def helm_chart_version(version: str) -> str:
+    """Convert the build version to the SemVer used by Helm packages."""
+    if re.fullmatch(FINAL_VERSION, version):
+        return version
+    match = DEVELOPMENT_VERSION.fullmatch(version)
+    if match is None:
+        raise ValueError(f"Unexpected build version for Helm: {version!r}")
+    return f"{match[1]}-dev.{match[2]}"
 
 
 def publication_metadata(version: str, repository: str, *, prerelease: bool) -> dict[str, str]:
@@ -163,11 +173,14 @@ def main() -> None:
     parser.add_argument("--tag")
     parser.add_argument("--nightly", action="store_true")
     parser.add_argument("--build-version", metavar="VERSION")
+    parser.add_argument("--helm-chart-version", metavar="VERSION")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--checksums", type=Path)
     args = parser.parse_args()
     if args.build_version:
         apply_build_version(args.build_version)
+    elif args.helm_chart_version is not None:
+        print(helm_chart_version(args.helm_chart_version))
     elif args.checksums:
         write_checksums(args.checksums)
     elif args.tag or args.nightly:

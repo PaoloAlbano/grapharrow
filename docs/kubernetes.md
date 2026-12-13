@@ -15,14 +15,16 @@ version or `image.digest` to pin a particular build.
 ## Quickstart on a single PVC
 
 Use `kubectl` with the target cluster, Helm 3, Python 3 and a default
-StorageClass. Copy the URL of the `grapharrow-*.tgz` chart from a
-[GraphArrow release](https://github.com/PaoloAlbano/grapharrow/releases)
-that includes the chart. The package supplies the corresponding GraphArrow
-image version.
+StorageClass. Open a [GraphArrow release](https://github.com/PaoloAlbano/grapharrow/releases)
+and copy the download URL labeled **Helm chart**. For a stable release
+`vX.Y.Z`, the chart is `grapharrow-X.Y.Z.tgz`. For a Nightly build
+`X.Y.Z.devN`, it is `grapharrow-X.Y.Z-dev.N.tgz`. For older releases, look
+for the `grapharrow-*.tgz` asset. The package supplies the corresponding
+GraphArrow image version.
 
 ```sh
 CHART_URL='https://github.com/PaoloAlbano/grapharrow/releases/download/<release-tag>/<chart-file>.tgz'
-CHART=./grapharrow-chart.tgz
+CHART=${CHART_URL##*/}
 curl --fail --location "$CHART_URL" --output "$CHART"
 
 kubectl create namespace grapharrow

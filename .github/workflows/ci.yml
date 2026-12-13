@@ -297,13 +297,19 @@ jobs:
             exit 1
           fi
       - name: Package the chart for installation
+        shell: bash
         env:
           BUILD_VERSION: ${{ inputs.build-version }}
         run: |
           version="${BUILD_VERSION:-$(python .github/release_metadata.py --version)}"
-          helm package charts/grapharrow --app-version "$version" --destination helm-dist
+          chart_version="$(python .github/release_metadata.py --helm-chart-version "$version")"
+          helm package charts/grapharrow --version "$chart_version" --app-version "$version" --destination helm-dist
           cd helm-dist
-          sha256sum grapharrow-*.tgz > SHA256SUMS-helm
+          chart="grapharrow-$chart_version.tgz"
+          helm template smoke "$chart" --show-only templates/statefulset.yaml \
+            --set auth.existingSecret=grapharrow-auth \
+            | grep -F "image: \"ghcr.io/paoloalbano/grapharrow:$version\""
+          sha256sum "$chart" > SHA256SUMS-helm
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: docker-amd64

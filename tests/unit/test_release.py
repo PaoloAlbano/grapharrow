@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -34,6 +35,13 @@ def test_release_version_comes_from_the_tag(metadata: Any) -> None:
         "prerelease": "false",
         "image": "ghcr.io/owner/grapharrow",
     }
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"), [("0.5.7", "0.5.7"), ("0.5.7.dev123", "0.5.7-dev.123")]
+)
+def test_helm_chart_version_uses_semver(metadata: Any, version: str, expected: str) -> None:
+    assert metadata.helm_chart_version(version) == expected
 
 
 @pytest.mark.parametrize("tag", ["0.2.0", "v0.02.0", "v0.2.0.dev1", "v0.2.0b1"])
@@ -286,6 +294,13 @@ def test_checksums_reject_changed_assets(metadata: Any, artifacts: Path, change:
         metadata.verify_checksums(artifacts)
 
 
+def write_chart_fixture(name: str) -> None:
+    data = b"validated chart"
+    (Path("helm-dist") / name).write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    Path("helm-dist/SHA256SUMS-helm").write_text(f"{digest}  {name}\n")
+
+
 @pytest.fixture
 def publication(metadata: Any, artifacts: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setitem(sys.modules, "release_metadata", metadata)
@@ -301,7 +316,7 @@ def publication(metadata: Any, artifacts: Path, monkeypatch: pytest.MonkeyPatch)
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
     Path("helm-dist").mkdir()
-    Path("helm-dist/grapharrow-0.1.0.tgz").write_bytes(b"validated chart")
+    write_chart_fixture("grapharrow-0.1.0.tgz")
     Path("image-reports").mkdir()
     for arch in ("amd64", "arm64"):
         for report in ("spdx", "buildkit", "vulnerabilities"):
@@ -337,8 +352,21 @@ def publication(metadata: Any, artifacts: Path, monkeypatch: pytest.MonkeyPatch)
     return publisher, calls
 
 
-def test_publication_promotes_tested_images_and_finalizes_last(publication: Any) -> None:
+def test_publication_promotes_tested_images_and_finalizes_last(
+    publication: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     publisher, calls = publication
+    original = publisher.run
+
+    def run(*args: str, **kwargs: Any) -> str:
+        if args[:3] == ("gh", "release", "create"):
+            notes = kwargs["input"]
+            assert "## Kubernetes" in notes
+            assert "/releases/download/v0.1.0/grapharrow-0.1.0.tgz" in notes
+            assert "/docs/kubernetes.md#quickstart-on-a-single-pvc" in notes
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(publisher, "run", run)
     publisher.main()
     assert [c[-1] for c in calls if c[:2] == ("docker", "load")] == [
         "images/image-amd64.tar.gz",
@@ -351,7 +379,7 @@ def test_publication_promotes_tested_images_and_finalizes_last(publication: Any)
     assert not any("build" in c for c in calls)
     creation = next(c for c in calls if c[:3] == ("gh", "release", "create"))
     assert "--draft" in creation and "--verify-tag" in creation
-    assert "helm-dist/grapharrow-0.1.0.tgz" in creation
+    assert "helm-dist/grapharrow-0.1.0.tgz#Helm chart (grapharrow-0.1.0.tgz)" in creation
     assert "image-reports/image-arm64.spdx.json" in creation
     assert "image-reports/image-amd64.buildkit.json" in creation
     assert "image-reports/image-amd64.vulnerabilities.json" in creation
@@ -509,6 +537,22 @@ def test_stable_release_rejects_assets_from_another_version(
     assert not calls
 
 
+@pytest.mark.parametrize("change", ["wrong version", "changed bytes", "wrong checksum target"])
+def test_invalid_helm_artifact_blocks_publication(publication: Any, change: str) -> None:
+    publisher, calls = publication
+    chart = Path("helm-dist/grapharrow-0.1.0.tgz")
+    if change == "wrong version":
+        chart.rename(chart.with_name("grapharrow-0.2.0.tgz"))
+    elif change == "changed bytes":
+        chart.write_bytes(b"unverified chart")
+    else:
+        checksums = chart.parent / "SHA256SUMS-helm"
+        checksums.write_text(checksums.read_text().replace(chart.name, "grapharrow-0.2.0.tgz"))
+    with pytest.raises(ValueError, match="Helm package"):
+        publisher.main()
+    assert not any(c[0] == "docker" or c[:3] == ("gh", "release", "create") for c in calls)
+
+
 @pytest.mark.parametrize(
     "label", ["org.opencontainers.image.revision", "org.opencontainers.image.version"]
 )
@@ -597,10 +641,13 @@ def test_nightly_creates_only_its_own_tag_after_image_validation(
 ) -> None:
     publisher, calls = publication
     tag, revision = "nightly-" + "a" * 40, "a" * 40
+    chart_name = "grapharrow-0.1.1-dev.42.tgz"
     for path in Path("dist").glob("grapharrow-0.1.0*"):
         path.rename(path.with_name(path.name.replace("0.1.0", "0.1.1.dev42")))
     metadata = sys.modules["release_metadata"]
     metadata.write_checksums(Path("dist"))
+    Path("helm-dist/grapharrow-0.1.0.tgz").unlink()
+    write_chart_fixture(chart_name)
     monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
     monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
     monkeypatch.setenv("RELEASE_VERSION", "0.1.1.dev42")
@@ -628,6 +675,7 @@ def test_nightly_creates_only_its_own_tag_after_image_validation(
     creation = next(c for c in calls if c[:3] == ("gh", "release", "create"))
     assert creation[3] == tag and "--prerelease" in creation
     assert "GraphArrow 0.1.1.dev42 (Nightly)" in creation
+    assert f"helm-dist/{chart_name}#Helm chart ({chart_name})" in creation
     assert "--latest=false" in calls[-2]
     assert not any("ghcr.io/owner/grapharrow:latest" in c for c in calls)
 

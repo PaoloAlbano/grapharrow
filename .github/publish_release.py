@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -17,6 +18,7 @@ from release_metadata import (
     NIGHTLY_TAG,
     STABLE_TAG,
     artifact_files,
+    helm_chart_version,
     publication_metadata,
     release_covers_commit,
     release_metadata,
@@ -66,12 +68,16 @@ def require_unused_image(image: str) -> None:
         raise RuntimeError(f"Could not verify container tag availability: {message}")
 
 
-def release_assets() -> list[Path]:
+def release_assets(version: str) -> tuple[Path, list[Path]]:
     chart_dir = Path("helm-dist")
-    charts = list(chart_dir.glob("grapharrow-*.tgz"))
-    if len(charts) != 1:
-        raise ValueError("Expected exactly one validated Helm package")
-    run("sha256sum", "--check", "--strict", "SHA256SUMS-helm", cwd=chart_dir)
+    chart = chart_dir / f"grapharrow-{helm_chart_version(version)}.tgz"
+    if list(chart_dir.glob("grapharrow-*.tgz")) != [chart]:
+        raise ValueError(f"Expected exactly one validated Helm package named {chart.name}")
+    checksums = chart_dir / "SHA256SUMS-helm"
+    with chart.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if checksums.read_text() != f"{digest}  {chart.name}\n":
+        raise ValueError("Helm package checksum does not match the tested artifact")
     reports = []
     for arch in ARCHITECTURES:
         for suffix in ("spdx.json", "buildkit.json", "vulnerabilities.json"):
@@ -79,7 +85,7 @@ def release_assets() -> list[Path]:
             if not report.is_file():
                 raise ValueError(f"Missing validated image report: {report}")
             reports.append(report)
-    return [*charts, chart_dir / "SHA256SUMS-helm", *reports]
+    return chart, [checksums, *reports]
 
 
 def container_package_exists(repository: str) -> bool:
@@ -199,9 +205,17 @@ def main() -> None:
         return
     if any(r["tag_name"] == tag for r in releases):
         raise ValueError(f"Release {tag} already exists; inspect any previous partial run")
-    assets = release_assets()
+    chart, assets = release_assets(version)
     previous_tag = previous_release_tag(releases, tag, revision)
-    notes = commit_notes(repository, revision, previous_tag)
+    repository_url = f"https://github.com/{repository}"
+    history_notes = commit_notes(repository, revision, previous_tag)
+    notes = (
+        "## Kubernetes\n\n"
+        f"- [Helm chart (`{chart.name}`)]({repository_url}/releases/download/{tag}/{chart.name})\n"
+        f"- [Installation guide]({repository_url}/blob/{revision}/docs/kubernetes.md"
+        "#quickstart-on-a-single-pvc)\n\n"
+        f"{history_notes}"
+    )
     package_exists = container_package_exists(repository)
     latest = metadata["prerelease"] == "false"
     if latest:
@@ -274,6 +288,7 @@ def main() -> None:
             f"GraphArrow {version} (Nightly)" if nightly else tag,
             *[str(p) for p in files],
             "dist/SHA256SUMS",
+            f"{chart}#Helm chart ({chart.name})",
             *map(str, assets),
         ]
         if previous_tag is not None:

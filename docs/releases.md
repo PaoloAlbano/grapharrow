@@ -98,8 +98,8 @@ without publishing artifacts.
 
 The release workflow requires the tagged commit to belong to `main` and the
 tag to use the form `vX.Y.Z`. It applies that version to `pyproject.toml` and
-`uv.lock` in the build checkout. The wheel, source archive and container
-use that version. The release requires no version-bump commit.
+`uv.lock` in the build checkout. The wheel, source archive, container and
+Helm chart use that version. The release requires no version-bump commit.
 
 ## Release notes
 
@@ -110,6 +110,8 @@ compares against the closest published stable or Nightly tag on its history.
 Without an eligible prior tag, the list covers the full history of the release
 commit. The GitHub-generated pull request summary uses the same base when one
 exists.
+
+The **Kubernetes** section links to the Helm chart and the installation guide.
 
 ## Nightly builds
 
@@ -126,7 +128,9 @@ version, or the next patch of the latest stable version. The suffix is the
 release workflow run number. The build checkout updates the package metadata
 and lockfile for the wheel and source archive. The commit on `main` retains
 its original version. GHCR publishes a versioned development image and its
-architecture tags. The Docker `latest` tag tracks the latest stable release.
+architecture tags. Helm uses the SemVer form `0.1.1-dev.42` for the chart
+version and keeps `0.1.1.dev42` as `appVersion` for the image tag. The Docker
+`latest` tag tracks the latest stable release.
 
 The workflow creates a Nightly tag only after validation succeeds. If
 publication fails after creating the tag, inspect the tag, any draft and
@@ -141,7 +145,7 @@ For a release version `X.Y.Z`, the workflow creates a GitHub Release containing:
 - `grapharrow-X.Y.Z.tar.gz`;
 - `runtime-requirements.txt`, the exported runtime lock used by Docker, including the `cloud` and `delta` extras;
 - `SHA256SUMS`, covering those artifacts;
-- a Helm chart package and `SHA256SUMS-helm`;
+- `grapharrow-X.Y.Z.tgz`, labeled **Helm chart** in the release assets, and `SHA256SUMS-helm`;
 - SPDX SBOMs, BuildKit provenance records and vulnerability reports for both architectures.
 
 Install the wheel downloaded from the release with:
@@ -161,9 +165,8 @@ ghcr.io/paoloalbano/grapharrow:X.Y.Z
 
 The image selects `linux/amd64` or `linux/arm64` automatically. Append `-amd64` or
 `-arm64` to select an architecture explicitly. The newest stable release
-updates `latest`. The chart has its own version in `Chart.yaml` and is
-packaged with its application version set to `X.Y.Z`. See
-[Deploying GraphArrow on Kubernetes](kubernetes.md).
+updates `latest`. The packaged chart defaults to the image tag in
+`appVersion`. See [Deploying GraphArrow on Kubernetes](kubernetes.md).
 See [Server Startup and Authentication](server-configuration.md#docker) for
 credentials, ports, persistent data and running Bolt from the image.
 
