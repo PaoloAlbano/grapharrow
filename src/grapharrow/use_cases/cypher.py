@@ -850,7 +850,7 @@ class CypherQueryUseCase:
                             if result is not None:
                                 return result
                         elif isinstance(compiled, CompiledMatchCreateQuery) and idempotency is None:
-                            result = self._try_native_match_create(compiled)
+                            result = self._try_match_create_append(compiled)
                             if result is not None:
                                 return result
                         return self._execute_write(
@@ -2176,16 +2176,11 @@ class CypherQueryUseCase:
         selected = rows.filter(pc.is_in(values, value_set=ordered[column]))
         return selected if selected.num_rows <= rows.num_rows // 2 else rows
 
-    def _try_native_match_create(self, query: CompiledMatchCreateQuery) -> QueryResult | None:
+    def _try_match_create_append(self, query: CompiledMatchCreateQuery) -> QueryResult | None:
         """Append relationships between bound nodes against the pinned MATCH snapshot."""
         graph = self._graph_service
-        if (
-            not isinstance(graph, GraphStateUseCase)
-            or graph.storage_backend_name != "native"
-            or any(
-                not pattern.left_bound or not pattern.right_bound
-                for pattern in query.create_patterns
-            )
+        if not isinstance(graph, GraphStateUseCase) or any(
+            not pattern.left_bound or not pattern.right_bound for pattern in query.create_patterns
         ):
             return None
 
@@ -2214,10 +2209,10 @@ class CypherQueryUseCase:
                         if staged is not None:
                             return self._match_create_result(query, matched_rows)
 
-                return self._execute_write(
-                    lambda executor: executor._publish_match_create(query, matched_rows),
-                    base_snapshot=base,
-                )
+                    return self._execute_write(
+                        lambda executor: executor._publish_match_create(query, matched_rows),
+                        base_snapshot=base,
+                    )
         except SchemaError as error:
             raise QueryError(
                 str(error), category="ConstraintVerificationFailed", detail="ConstraintViolation"

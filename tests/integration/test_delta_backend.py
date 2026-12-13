@@ -7,7 +7,7 @@ import multiprocessing
 import os
 import signal
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from multiprocessing.connection import Connection
@@ -24,12 +24,13 @@ from grapharrow.adapters import FileSystemAdapter
 from grapharrow.app import build_application
 from grapharrow.config import GraphArrowSettings
 from grapharrow.core import DatabaseLayout
-from grapharrow.core.errors import StorageError, WriteConflictError
-from grapharrow.domain import SnapshotId
+from grapharrow.core.errors import QueryError, StorageError, WriteConflictError
+from grapharrow.domain import CatalogVersion, ConstraintDefinition, SnapshotId
 from grapharrow.domain.snapshot import IdempotencyReceipt
 from grapharrow.interfaces.cli import main
 from grapharrow.interfaces.embedded import Database
 from grapharrow.interfaces.rest import create_rest_app
+from grapharrow.use_cases import GraphTransactionUseCase
 from grapharrow.use_cases.ana import GraphArrowAgentBackend
 from grapharrow.use_cases.ana_resources import AnaQuotaExceeded, AnaResourceBudget
 from tests.integration.delta_log_gate import pause_delta_log_put
@@ -55,6 +56,9 @@ SET_EDGE = "MATCH ()-[r:WROTE]->() WHERE id(r)=$id SET r.since=$since RETURN r.s
 BATCH_SET_EDGE = (
     "UNWIND $updates AS u MATCH ()-[r:WROTE]->() WHERE id(r)=u.id "
     "SET r.since=u.since RETURN r.since AS since"
+)
+MATCH_CREATE_EDGES = (
+    "MATCH (a:Author), (b:Book) CREATE (a)-[:WROTE {since:$year}]->(b) RETURN count(*) AS created"
 )
 
 
@@ -1583,6 +1587,154 @@ def test_wrong_storage_backend_refuses_existing_database(first: Any, tmp_path: P
 
 def _active_edge_files(table: Any) -> set[str]:
     return {uri for uri in table.file_uris() if Path(uri).parent.name.startswith("kind=edges")}
+
+
+@pytest.mark.parametrize("delta_database", ["local", "s3"], indirect=True)
+def test_delta_match_create_only_loads_the_edge_tail(
+    delta_database: tuple[str | Path, GraphArrowSettings], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from grapharrow.storage import delta
+
+    path, settings = delta_database
+    settings = settings.model_copy(update={"edge_parquet_range_size": 2})
+    app = build_application(path, settings=settings)
+    cypher = app.use_cases.cypher
+    cypher.execute(CREATE_EDGE_RANGES)
+    cypher.execute("MATCH (a:Author), (b:Book) CREATE (a)-[:WROTE]->(b)")
+    cypher.execute("CREATE (:Author), (:Book)")
+    graph = app.use_cases.graph
+    before = graph.capture_snapshot()
+    before_edges = app.storage_backend._require_table(before.snapshot_id)
+    original_partition = delta._partition
+    reads = []
+
+    def observe(table, kind, *args, **kwargs):
+        if kind.startswith("edges"):
+            reads.append(kind)
+        return original_partition(table, kind, *args, **kwargs)
+
+    def fail(*args, **kwargs):
+        pytest.fail("The Delta batch must not open a full graph transaction")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(delta, "_partition", observe)
+        patch.setattr(GraphTransactionUseCase, "__init__", fail)
+        assert cypher.execute(MATCH_CREATE_EDGES, {"year": 2030}).rows == ({"created": 4},)
+    assert reads == ["edges-00000000000000000002"]
+    reader = build_application(path, settings=settings).use_cases.graph
+    final = reader.load_state()
+    assert final.snapshot.parent_snapshot_id == before.snapshot_id
+    assert [edge.edge_id for edge in final.edges] == list(range(1, 10))
+    assert {(edge.src_id, edge.dst_id, edge.properties["since"]) for edge in final.edges[5:]} == {
+        (src, dst, 2030) for src in (1, 3) for dst in (2, 4)
+    }
+    assert len(reader.load_state(snapshot=before).edges) == 5
+    after_edges = app.storage_backend._require_table(final.snapshot.snapshot_id)
+    assert len(_active_edge_files(before_edges) & _active_edge_files(after_edges)) == 2
+    assert app.use_cases.admin.verify().ok
+
+
+@pytest.mark.parametrize("delta_database", ["s3"], indirect=True)
+@pytest.mark.parametrize("delete_matched_endpoint", [False, True])
+def test_delta_match_create_rejects_an_advanced_head(
+    delta_database: tuple[str | Path, GraphArrowSettings],
+    monkeypatch: pytest.MonkeyPatch,
+    delete_matched_endpoint: bool,
+) -> None:
+    path, settings = delta_database
+    first = build_application(path, settings=settings)
+    first.use_cases.cypher.execute(CREATE_EDGE_RANGES)
+    second = build_application(path, settings=settings)
+    before = first.use_cases.graph.capture_snapshot()
+    matched, resume = Event(), Event()
+    finalize = first.use_cases.cypher._finalize_table_query_result
+
+    def wait_for_winner(*args, **kwargs):
+        matched.set()
+        assert resume.wait(30)
+        return finalize(*args, **kwargs)
+
+    def fail(*args, **kwargs):
+        pytest.fail("The Delta batch must not open a full graph transaction")
+
+    monkeypatch.setattr(first.use_cases.cypher, "_execute_write", fail)
+    monkeypatch.setattr(first.use_cases.cypher, "_finalize_table_query_result", wait_for_winner)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(first.use_cases.cypher.execute, MATCH_CREATE_EDGES, {"year": 2040})
+        try:
+            assert matched.wait(30)
+            if delete_matched_endpoint:
+                second.use_cases.cypher.execute("MATCH (a:Author) DETACH DELETE a")
+            else:
+                second.use_cases.cypher.execute(MATCH_CREATE_EDGES, {"year": 2030})
+        finally:
+            resume.set()
+        with pytest.raises(WriteConflictError):
+            pending.result(timeout=30)
+    after = second.use_cases.graph.load_state()
+    assert after.snapshot.parent_snapshot_id == before.snapshot_id
+    if delete_matched_endpoint:
+        assert not after.edges
+    else:
+        assert [edge.properties["since"] for edge in after.edges] == [2020] * 4 + [2030]
+    retry = first.use_cases.cypher.execute(MATCH_CREATE_EDGES, {"year": 2040})
+    assert retry.rows == ({"created": 0 if delete_matched_endpoint else 1},)
+
+
+@pytest.mark.parametrize("delta_database", ["local"], indirect=True)
+def test_delta_match_create_aborts_when_return_fails(
+    delta_database: tuple[str | Path, GraphArrowSettings], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, settings = delta_database
+    app = build_application(path, settings=settings)
+    app.use_cases.cypher.execute(CREATE_EDGE_RANGES)
+    before = app.use_cases.graph.capture_snapshot()
+
+    def fail(*args, **kwargs):
+        raise QueryError("Result projection failed")
+
+    monkeypatch.setattr(app.use_cases.cypher, "_finalize_table_query_result", fail)
+    with pytest.raises(QueryError, match="Result projection failed"):
+        app.use_cases.cypher.execute(MATCH_CREATE_EDGES, {"year": 2030})
+    assert app.use_cases.graph.capture_snapshot() == before
+
+
+@pytest.mark.parametrize("delta_database", ["local"], indirect=True)
+def test_delta_match_create_preserves_relationship_constraints(
+    delta_database: tuple[str | Path, GraphArrowSettings],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path, settings = delta_database
+    app = build_application(path, settings=settings)
+    app.use_cases.cypher.execute(CREATE_EDGE_RANGES)
+    base = app.use_cases.graph.capture_snapshot()
+    catalog = app.repositories.catalog.load_for_snapshot(base)
+    app.repositories.catalog.write(
+        replace(
+            catalog,
+            version=CatalogVersion(catalog.version.value + 1),
+            constraints=(
+                ConstraintDefinition(
+                    kind="required",
+                    owner_kind="relationship_type",
+                    owner_name="WROTE",
+                    property_name="since",
+                ),
+            ),
+        ),
+        base=base,
+    )
+    constrained = app.use_cases.graph.capture_snapshot()
+    original = app.use_cases.cypher._match_rows
+
+    def match_once(*args, **kwargs):
+        assert kwargs["state"].snapshot == constrained
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(app.use_cases.cypher, "_match_rows", match_once)
+    with pytest.raises(QueryError, match="is required"):
+        app.use_cases.cypher.execute(MATCH_CREATE_EDGES, {"year": None})
+    assert app.use_cases.graph.capture_snapshot() == constrained
 
 
 @pytest.mark.parametrize("delta_database", ["local", "s3"], indirect=True)

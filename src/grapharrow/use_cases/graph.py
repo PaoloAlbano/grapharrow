@@ -155,10 +155,6 @@ class GraphStateUseCase:
         """Serialize a complete database mutation with other coordinated writers."""
         return self._writer.hold()
 
-    @property
-    def storage_backend_name(self) -> str:
-        return self._storage_backend.name
-
     def append_edges(
         self, edges_to_create: tuple[EdgeInput, ...], *, base: SnapshotManifest | None = None
     ) -> AbstractContextManager[tuple[EdgeRecord, ...] | None]:

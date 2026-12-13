@@ -1033,10 +1033,80 @@ class DeltaStorageBackend:
             with self.pin_snapshot(receipt.base.snapshot_id):
                 yield receipt.base
 
+    @contextmanager
     def append_edges(
         self, edges_to_create: tuple[EdgeInput, ...], *, base: SnapshotManifest | None = None
-    ) -> AbstractContextManager[tuple[EdgeRecord, ...] | None]:
-        return nullcontext(None)
+    ) -> Iterator[tuple[EdgeRecord, ...] | None]:
+        """Append relationships to the version used to bind their endpoints."""
+        if base is None:
+            yield None
+            return
+        if not edges_to_create:
+            yield ()
+            return
+        with self._writer.hold(), self.pin_snapshot(base.snapshot_id):
+            current = self._describe_pinned_read_version(self._read_table(base.snapshot_id))
+            head = current.head
+            width = head.edge_range_size
+            additions = Counter(rel_type for _, _, rel_type, _ in edges_to_create)
+            targets = additions.keys()
+            catalog = current.catalog
+            if (
+                not width
+                or not targets <= {definition.name for definition in catalog.relationship_types}
+                or any(
+                    rule.owner_kind == "relationship_type" and rule.owner_name in targets
+                    for rule in catalog.constraints
+                )
+                or any(
+                    definition.owner_kind == "relationship_type"
+                    and definition.owner_name in targets
+                    and not definition.nullable
+                    for definition in catalog.properties
+                )
+                or not _delta_append_endpoints_exist(current, edges_to_create)
+            ):
+                yield None
+                return
+
+            last_id = 0
+            tail = None
+            if head.edge_count:
+                ranges = current.edge_ranges
+                if not ranges:
+                    yield None
+                    return
+                tail_kind = ranges[-1].partition
+                tail = _partition(current.table, tail_kind, EDGE_SCHEMA.names).cast(EDGE_SCHEMA)
+                last_id = pc.max(tail["edge_id"]).as_py()
+                if last_id is None or _edge_partition((last_id - 1) // width) != tail_kind:
+                    yield None
+                    return
+            if last_id + len(edges_to_create) >= 2**63:
+                yield None
+                return
+
+            edges = [
+                EdgeRecord(edge_id, rel_type, src_id, dst_id, dict(properties))
+                for edge_id, (src_id, dst_id, rel_type, properties) in enumerate(
+                    edges_to_create, start=last_id + 1
+                )
+            ]
+            partitions = _edge_partitions(_edges_table(edges), width)
+            if tail is not None and tail_kind in partitions:
+                partitions[tail_kind] = pa.concat_tables([tail, partitions[tail_kind]])
+            next_head = _new_head(
+                head.node_count,
+                head.edge_count + len(edges),
+                head.labels,
+                dict(Counter(head.relationships) + additions),
+                None,
+                width,
+                metadata_version=base.snapshot_id.value,
+                node_ranges=head.node_ranges,
+            )
+            yield tuple(edges)
+            self._commit(self._require_table(base.snapshot_id), next_head, catalog, partitions)
 
     @contextmanager
     def edit_edge_properties_by_id(
@@ -1698,6 +1768,27 @@ def _edge_partitions(table: pa.Table, width: int) -> dict[str, pa.Table]:
     if not table.num_rows:
         return {}
     return {_edge_partition(bucket): rows for bucket, rows in _edge_ranges(table, width)}
+
+
+def _delta_append_endpoints_exist(current: _ReadVersion, edges: tuple[EdgeInput, ...]) -> bool:
+    ids_by_partition: dict[str, set[int]] = {}
+    for source, target, _, _ in edges:
+        for node_id in (source, target):
+            if type(node_id) is not int or not 1 <= node_id < 2**63:
+                return False
+            kind = (
+                _node_partition((node_id - 1) // NODE_RANGE_SIZE)
+                if current.head.node_ranges
+                else "nodes"
+            )
+            ids_by_partition.setdefault(kind, set()).add(node_id)
+    for kind, ids in ids_by_partition.items():
+        present = _partition(
+            current.table, kind, ["node_id"], ds.field("node_id").isin(sorted(ids)), exact=True
+        )
+        if set(present["node_id"].to_pylist()) != ids:
+            return False
+    return True
 
 
 def _node_partitions(table: pa.Table) -> dict[str, pa.Table]:
