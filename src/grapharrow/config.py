@@ -9,6 +9,8 @@ from typing import Literal
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DEFAULT_VARIABLE_LENGTH_HOPS = 10
+
 
 class GraphArrowSettings(BaseSettings):
     """Project-wide settings loaded from environment variables when present."""
@@ -76,6 +78,12 @@ class GraphArrowSettings(BaseSettings):
     ana_read_cache_max_bytes_per_session: int = Field(default=4 * 1024 * 1024, ge=1024)
     ana_adjacency_index_max_bytes_per_session: int = Field(default=8 * 1024 * 1024, ge=0)
     cypher_max_concurrent_queries: int = Field(default=0, ge=0)
+    cypher_max_variable_length_hops: int = Field(default=DEFAULT_VARIABLE_LENGTH_HOPS, ge=1, le=10)
+    cypher_process_memory_limit_bytes: int | None = Field(
+        default=None,
+        gt=0,
+        description="Optional process RSS ceiling for Cypher memory pressure checks.",
+    )
     cypher_parse_cache_max_entries: int = Field(default=128, ge=0)
     cypher_parse_cache_max_source_bytes: int = Field(default=262144, ge=0)
     parquet_filter_pushdown_enabled: bool = Field(default=True)

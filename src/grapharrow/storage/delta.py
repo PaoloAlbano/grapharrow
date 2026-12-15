@@ -51,6 +51,7 @@ from grapharrow.domain.snapshot import IdempotencyReceipt
 from grapharrow.repositories.catalog import deserialize_catalog, serialize_catalog
 from grapharrow.repositories.graph import (
     ADJACENCY_BY_SOURCE_SCHEMA,
+    EDGE_PROPERTY_PAYLOAD_SCHEMA,
     EDGE_SCHEMA,
     NODE_RANGE_SIZE,
     NODE_SCHEMA,
@@ -1716,9 +1717,13 @@ def _partition(
             dataset = table.to_pyarrow_dataset(
                 file_pruning_predicate=partition_filter or [("kind", "=", kind)]
             )
-        if kind == "metadata" or kind.startswith("receipt-"):
+        if (
+            kind == "metadata"
+            or kind.startswith("receipt-")
+            or (expression is not None and columns == EDGE_PROPERTY_PAYLOAD_SCHEMA.names)
+        ):
             # Avoid background Parquet work on Delta's Python-backed filesystem
-            # when a writer exits immediately after reading metadata or receipts.
+            # when a process exits immediately after a small read.
             return dataset.to_table(
                 columns=columns,
                 filter=expression,

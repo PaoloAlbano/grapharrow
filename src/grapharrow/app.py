@@ -118,6 +118,8 @@ def build_application(
         read_only=resolved_settings.storage_read_only,
         snapshot_tables=snapshot_tables,
         cypher_max_concurrent_queries=resolved_settings.cypher_max_concurrent_queries,
+        cypher_max_variable_length_hops=resolved_settings.cypher_max_variable_length_hops,
+        cypher_process_memory_limit_bytes=resolved_settings.cypher_process_memory_limit_bytes,
         property_index_max_bytes=resolved_settings.property_index_max_bytes,
         adjacency_index_max_bytes=resolved_settings.adjacency_index_max_bytes,
     )

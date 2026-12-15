@@ -189,6 +189,26 @@ def interfaces(
     assert app.state.ana_resource_budget.used_bytes == 0
 
 
+def test_ten_hop_cypher_paths_over_rest_and_bolt(interfaces: Interfaces) -> None:
+    nodes = [f"(n{i}:Hop {{serial:{i}}})" for i in range(11)]
+    edges = [f"(n{i})-[:NEXT]->(n{i + 1})" for i in range(10)]
+    interfaces.write("embedded", "CREATE " + ", ".join([*nodes, *edges]), {})
+    match = "MATCH p=(:Hop {serial:0})-[:NEXT*10]->() "
+    rest = interfaces.rest_query(match + "RETURN p LIMIT 1", {})
+    path = rest["rows"][0]["p"]
+    assert [node["properties"]["serial"] for node in path["nodes"]] == list(range(11))
+    assert len(path["relationships"]) == 10
+    assert interfaces.rest_query(match + "RETURN p LIMIT 0", {})["rows"] == []
+    with interfaces.bolt.session() as session:
+        path = session.run(match + "RETURN p LIMIT 100").single(strict=True)["p"]
+        assert [node["serial"] for node in path.nodes] == list(range(11))
+        assert len(path.relationships) == 10
+        (record,) = session.run(
+            "MATCH p=(:Hop {serial:0})-[:NEXT*9..10]->() RETURN count(p) AS paths"
+        )
+        assert record["paths"] == 2
+
+
 @dataclass(frozen=True)
 class Case:
     name: str

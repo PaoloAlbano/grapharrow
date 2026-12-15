@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -37,7 +38,7 @@ from grapharrow.use_cases import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
 
 
 SessionMode = Literal["read", "write"]
@@ -373,6 +374,18 @@ class Database:
         """Create the default embedded session, which is currently read-only by design."""
 
         return Session(database=self, mode="read")
+
+    def path_pages(
+        self,
+        query: str,
+        params: Mapping[str, object] | None = None,
+        *,
+        page_size: int = 100,
+    ) -> AbstractContextManager[Iterator[QueryResult]]:
+        """Iterate pages of a simple named path query on one pinned snapshot."""
+        from grapharrow.use_cases.cypher_path_limit import open_path_pages
+
+        return open_path_pages(self._app.use_cases.cypher, query, dict(params or {}), page_size)
 
     def read_transaction(self) -> Session:
         """Create a read-only embedded session for callers that want explicit intent."""

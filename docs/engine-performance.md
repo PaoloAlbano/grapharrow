@@ -234,6 +234,16 @@ for each table. Queries borrow tables until their results have been built,
 and ANA workflows borrow tables until they close. A new publication reuses
 entries for files that it still references.
 
+Native retains canonical node ranges and unfiltered node property projections
+by immutable file. Cold reads of canonical tables and property projections
+that include node IDs use a grouped Parquet scan. Later snapshots can reuse
+its file slices when the projection schema is compatible. A later filter can
+use a cached projection when all of its predicate columns are present. Cold
+filtered reads still push eligible predicates down to Parquet. Native readers
+check the current pointer on each snapshot capture and share the decoded
+manifest while the pointer stays the same.
+Administrative verification reads the published manifest from storage.
+
 Concurrent misses for the same table share one load. An application can
 start two independent cold table loads at a time, and an in-progress load
 leaves cache hits available. Nested range reads share their enclosing
@@ -245,7 +255,7 @@ Native guards that same load with its writer lock to coordinate with vacuum.
 
 Set `GRAPHARROW_SNAPSHOT_TABLE_CACHE_MAX_BYTES` to adjust the per-application
 budget, which defaults to 67108864 bytes (64 MiB). A value of 0 disables
-sharing. Unused entries are eligible for eviction. A table above the
+table sharing. Unused entries are eligible for eviction. A table above the
 available cache budget is read for its caller. The setting controls retained
 tables and label projections. Query intermediates, uncached reads and other
 engine caches have their own memory costs.

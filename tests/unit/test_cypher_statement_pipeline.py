@@ -150,11 +150,11 @@ def test_traversal_bounds_preserve_supported_and_unsupported_paths(tmp_path: Pat
     with db.write_transaction() as session:
         session.query("CREATE (:A)-[:R]->(:B)")
     with db.read_transaction() as session:
-        assert session.query("MATCH (:A)-[r:R*1..5]->(:B) RETURN size(r) AS hops").rows == (
+        assert session.query("MATCH (:A)-[r:R*1..10]->(:B) RETURN size(r) AS hops").rows == (
             {"hops": 1},
         )
-        with pytest.raises(QueryError, match="at most 5 hops"):
-            session.query("MATCH (:A)-[r:R*1..6]->(:B) RETURN r")
+        with pytest.raises(QueryError, match="at most 10 hops"):
+            session.query("MATCH (:A)-[r:R*1..11]->(:B) RETURN r")
         with pytest.raises(QueryError) as caught:
             session.query("MATCH (:A)-[r:R*]->(:B) RETURN r")
         assert (caught.value.category, caught.value.phase, caught.value.detail) == (

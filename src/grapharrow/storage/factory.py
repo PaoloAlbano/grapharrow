@@ -54,6 +54,7 @@ def create_storage_backend(
             parquet_adapter=parquet_adapter,
             tabular_adapter=tabular_adapter,
             edge_parquet_range_size=settings.edge_parquet_range_size,
+            snapshot_tables=snapshot_tables,
         ),
         filesystem=filesystem,
     )

@@ -7,10 +7,12 @@ import json
 import math
 import os
 import re
-from collections.abc import Callable, Generator, Iterable, Mapping
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from functools import partial
+from sys import getsizeof
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import pyarrow as pa  # type: ignore[import-untyped]
@@ -36,6 +38,16 @@ from grapharrow.interfaces.opencypher.generated.vendor.opencypher.GraphArrowCyph
 )
 from grapharrow.repositories import EdgeRecord, NodeRecord
 from grapharrow.storage.contracts import NodePropertyScan
+from grapharrow.use_cases.cypher_memory import (
+    FRONTIER_RESERVATION_BYTES,
+    TraversalJoin,
+    enable_read_traversal_queue,
+    has_traversal,
+    reserve_memory,
+    reserve_python_rows,
+    run_read_traversal,
+    variable_length_hop_limit,
+)
 from grapharrow.use_cases.cypher_path import PathValue
 from grapharrow.use_cases.cypher_plan import (
     AggregateCountPlan,
@@ -80,10 +92,11 @@ _FULL_ENTITY_FIELDS = "*"
 _DISABLE_PLANNER_ENV = "GRAPHARROW_DISABLE_CYPHER_PLANNER"
 _UNRESOLVED_REFERENCE = object()
 _INCREMENTAL_MATCH_MAX_INPUT_ROWS = 256
-_MAX_VARIABLE_LENGTH_HOPS = 5
 _LABEL_ENCODING_ARROW_MIN_ROWS = 256
 NodeBindingSource: TypeAlias = tuple[NodeRecord, ...] | pa.Table
 EdgeBindingSource: TypeAlias = tuple[EdgeRecord, ...] | pa.Table
+EndpointTransition: TypeAlias = tuple[int, int, int]
+EndpointTransitions: TypeAlias = dict[int, tuple[EndpointTransition, ...]]
 PropertyTableLoader: TypeAlias = Callable[[str, set[str] | None], pa.Table]
 PropertyTableScan: TypeAlias = Callable[[str, set[str] | None, tuple[ScanPredicate, ...]], pa.Table]
 
@@ -602,6 +615,13 @@ def _query_phase(phase: QueryPhase) -> Generator[None, None, None]:
             phase=phase,
             detail="NestingLimit",
         ) from error
+    except MemoryError as error:
+        raise QueryError(
+            "The Cypher operation could not allocate memory.",
+            category="ResourceExhausted",
+            phase="runtime",
+            detail="MemoryPressure",
+        ) from error
 
 
 def _public_query_result(result: QueryResult) -> QueryResult:
@@ -656,9 +676,9 @@ class CypherQueryUseCase:
         """Use the columnar result when the final projection preserves public values."""
         with self._graph_service.cypher_query_slot(), _query_phase("compile"):
             result = self._execute(query, params, arrow=True)
-        if isinstance(result, QueryResult):
-            return _public_query_result(result)
-        return result
+            if isinstance(result, QueryResult):
+                return _public_query_result(result)
+            return result
 
     def execute_idempotent_write(
         self,
@@ -749,6 +769,8 @@ class CypherQueryUseCase:
 
         if contains_updates(parse_tree):
             return self._compile_and_execute_write(parse_tree, normalized, parameters)
+        if isinstance(self._graph_service, GraphStateUseCase):
+            enable_read_traversal_queue()
         if needs_pipeline(parse_tree, normalized, parameters):
             read_query = ReadCompiler(parameters, self._procedures).compile(parse_tree)
             with _query_phase("runtime"):
@@ -1539,19 +1561,40 @@ class CypherQueryUseCase:
         if shape is None:
             return None
 
+        from grapharrow.use_cases.cypher_frontier import select_reachable_adjacency
+
         pattern, return_item = shape
-        if state is None:
-            state = self._graph_service.load_tabular_state(include_edges=False)
-        adjacency_loader = self._adjacency_loader_for_state(state)
-        node_property_loader = self._node_property_loader_for_state(state)
-        result_rows = _match_distinct_endpoint_range_table(
-            state.node_table,
-            pattern,
-            return_item,
-            self._tabular,
-            adjacency_by_source_loader=adjacency_loader,
-            node_property_loader=node_property_loader,
+        (step,) = pattern.steps
+        graph = self._graph_service
+        lease = (
+            self._graph_service.borrow_tabular_state(include_edges=False)
+            if state is None
+            else nullcontext(state)
         )
+        with lease as pinned:
+            adjacency_loader = self._adjacency_loader_for_state(pinned)
+            node_property_loader = self._node_property_loader_for_state(pinned)
+            select_adjacency = None
+            if isinstance(graph, GraphStateUseCase) and step.rel_type is not None:
+                select_adjacency = partial(
+                    select_reachable_adjacency,
+                    graph,
+                    pinned.snapshot,
+                    step.rel_type,
+                    max_hops=step.max_hops,
+                )
+            result_rows = run_read_traversal(
+                partial(
+                    _match_distinct_endpoint_range_table,
+                    pinned.node_table,
+                    pattern,
+                    return_item,
+                    self._tabular,
+                    adjacency_by_source_loader=adjacency_loader,
+                    node_property_loader=node_property_loader,
+                    select_adjacency=select_adjacency,
+                )
+            )
         result_rows = self._apply_result_window(
             result_rows,
             order_by=query.order_by,
@@ -5271,14 +5314,17 @@ def _compile_range_literal(
     if range_ctx is None:
         return 1, 1
 
+    hop_limit = variable_length_hop_limit(compiling=True)
     text = "".join(range_ctx.getText().split())
     exact_match = re.fullmatch(r"\*(\d+)", text)
     if exact_match is not None:
         exact = int(exact_match.group(1))
         if exact == 0 and not allow_ranged_bindings:
             raise QueryError("Variable-length relationships require at least one hop.")
-        if exact > _MAX_VARIABLE_LENGTH_HOPS:
-            raise QueryError("Variable-length relationships are limited to at most 5 hops.")
+        if exact > hop_limit:
+            raise QueryError(
+                f"Variable-length relationships are limited to at most {hop_limit} hops."
+            )
         return exact, exact
 
     bounds = r"\*(\d*)\.\.(\d+)" if allow_ranged_bindings else r"\*(\d+)\.\.(\d+)"
@@ -5291,8 +5337,10 @@ def _compile_range_literal(
         if max_hops < min_hops and not allow_ranged_bindings:
             # The general MATCH pipeline handles empty intervals before expansion.
             raise QueryError("Variable-length relationship upper bound must be >= lower bound.")
-        if max_hops > _MAX_VARIABLE_LENGTH_HOPS:
-            raise QueryError("Variable-length relationships are limited to at most 5 hops.")
+        if max_hops > hop_limit:
+            raise QueryError(
+                f"Variable-length relationships are limited to at most {hop_limit} hops."
+            )
         return min_hops, max_hops
 
     if re.fullmatch(r"\*(?:\d*\.\.)?", text):
@@ -7299,13 +7347,18 @@ def _match_path_with_relationship_ids(
         if step.min_hops == 0:
             frontiers.append(matched)
         edge_table = _path_step_edges(edges, step, adjacency_by_source_loader) if edge_ids else None
+        join = TraversalJoin(edge_table["__path_edge_from"]) if edge_table is not None else None
         for hop, edge_id in enumerate(edge_ids, 1):
-            assert edge_table is not None
+            assert edge_table is not None and join is not None
             candidates_for_hop = edge_table.rename_columns(
                 [edge_id, "__path_edge_from", "__path_edge_to"]
             )
-            matched = tabular.inner_join(
-                matched, candidates_for_hop, left_keys=frontier_id, right_keys="__path_edge_from"
+            matched = join.join(
+                tabular,
+                matched,
+                candidates_for_hop,
+                left_key=frontier_id,
+                right_key="__path_edge_from",
             )
             if not matched.num_rows:
                 break
@@ -7339,12 +7392,14 @@ def _match_path_with_relationship_ids(
                     pc.and_(pc.equal(frontier[identity], frontier[frontier_id]), valid_nodes)
                 )
             else:
-                joined = tabular.inner_join(
-                    frontier,
-                    next_nodes,
-                    left_keys=frontier_id,
-                    right_keys=_binding_column_name(step.node.variable, "__join_id"),
-                )
+                estimate = 2 * frontier.nbytes + 40 * frontier.num_rows + 48 * next_nodes.num_rows
+                with reserve_memory(estimate, "traversal endpoint join"):
+                    joined = tabular.inner_join(
+                        frontier,
+                        next_nodes,
+                        left_keys=frontier_id,
+                        right_keys=_binding_column_name(step.node.variable, "__join_id"),
+                    )
                 joined = _ensure_join_id_column(joined, step.node.variable)
             candidates.append(joined.drop_columns([frontier_id]))
         if not candidates:
@@ -7449,11 +7504,15 @@ def _match_fixed_path_table(
                     edge_table[f"{edge_prefix}.source"], edge_table[f"{edge_prefix}.target"]
                 )
             )
-        matched = tabular.inner_join(
-            matched,
-            edge_table,
-            left_keys=_binding_column_name(current_variable, _NODE_ID_FIELD),
-            right_keys=current_edge_key,
+        current_node_key = _binding_column_name(current_variable, _NODE_ID_FIELD)
+        matched = (
+            TraversalJoin(edge_table[current_edge_key]).join(
+                tabular, matched, edge_table, left_key=current_node_key, right_key=current_edge_key
+            )
+            if has_traversal()
+            else tabular.inner_join(
+                matched, edge_table, left_keys=current_node_key, right_keys=current_edge_key
+            )
         )
         matched = _ensure_edge_source_column(
             matched,
@@ -7638,13 +7697,15 @@ def _match_single_variable_length_path_table(
         node_property_loader=node_property_loader,
     )
     result_tables: list[pa.Table] = []
+    join = TraversalJoin(filtered_edges[f"{edge_prefix}.source"])
     for hop_count in range(1, step.max_hops + 1):
         current_edge_id_column = f"__varlen_edge_{hop_count - 1}.id"
-        joined_edges = tabular.inner_join(
+        joined_edges = join.join(
+            tabular,
             frontier,
             filtered_edges,
-            left_keys=current_id_column,
-            right_keys=f"{edge_prefix}.source",
+            left_key=current_id_column,
+            right_key=f"{edge_prefix}.source",
         )
         if joined_edges.num_rows == 0:
             break
@@ -7666,12 +7727,14 @@ def _match_single_variable_length_path_table(
         if joined_edges.num_rows == 0:
             break
 
-        joined_nodes = tabular.inner_join(
-            joined_edges,
-            end_nodes,
-            left_keys=f"{edge_prefix}.target",
-            right_keys=_binding_column_name(step.node.variable, "__join_id"),
-        )
+        estimate = 2 * joined_edges.nbytes + 32 * joined_edges.num_rows + 48 * end_nodes.num_rows
+        with reserve_memory(estimate, "traversal endpoint join"):
+            joined_nodes = tabular.inner_join(
+                joined_edges,
+                end_nodes,
+                left_keys=f"{edge_prefix}.target",
+                right_keys=_binding_column_name(step.node.variable, "__join_id"),
+            )
         if joined_nodes.num_rows == 0:
             break
 
@@ -7800,6 +7863,7 @@ def _match_distinct_endpoint_range_table(
     *,
     adjacency_by_source_loader: Callable[[str], pa.Table] | None,
     node_property_loader: PropertyTableLoader | None = None,
+    select_adjacency: Callable[[list[int]], pa.Table | None] | None = None,
 ) -> pa.Table:
     """Return distinct endpoint projections for bounded variable-length traversals."""
     assert return_item.field is not None
@@ -7837,41 +7901,61 @@ def _match_distinct_endpoint_range_table(
     if end_table.num_rows == 0:
         return _project_return_items_table(end_table, (return_item,))
 
-    edge_prefix = "__endpoint_range_edge"
-    edge_table = _edge_match_table(
-        pa.table({}),
-        edge_prefix,
-        step,
-        requested_fields=set(),
-        adjacency_by_source_loader=adjacency_by_source_loader,
-    )
-    if edge_table.num_rows == 0:
-        return _project_return_items_table(end_table.slice(0, 0), (return_item,))
-
-    end_value_by_id = _endpoint_value_map_from_table(end_table, return_item=return_item)
-    allowed_end_ids = set(end_value_by_id)
     start_ids = [
         int(value)
         for value in start_table[_binding_column_name(pattern.start.variable, _NODE_ID_FIELD)]
         .combine_chunks()
         .to_pylist()
     ]
-
-    if step.min_hops == 1:
-        matched_endpoint_ids = _distinct_reachable_endpoint_ids(
-            start_ids=start_ids,
-            adjacency=_adjacency_targets_from_edge_table(edge_table, edge_prefix=edge_prefix),
-            allowed_end_ids=allowed_end_ids,
-            max_hops=step.max_hops,
+    edges = select_adjacency(start_ids) if select_adjacency is not None else None
+    edge_prefix = "__endpoint_range_edge"
+    if edges is not None:
+        assert step.rel_type is not None
+        edge_table = _typed_adjacency_binding_table(
+            edges, edge_prefix, rel_type=step.rel_type, include_type=False
         )
     else:
-        matched_endpoint_ids = _distinct_endpoint_ids_with_relationship_uniqueness(
+        edge_table = _edge_match_table(
+            pa.table({}),
+            edge_prefix,
+            step,
+            requested_fields=set(),
+            adjacency_by_source_loader=adjacency_by_source_loader,
+        )
+    if edge_table.num_rows == 0:
+        return _project_return_items_table(end_table.slice(0, 0), (return_item,))
+
+    end_value_by_id = _endpoint_value_map_from_table(end_table, return_item=return_item)
+    allowed_end_ids = set(end_value_by_id)
+
+    if step.min_hops == 1:
+        with reserve_memory(64 * edge_table.num_rows, "reachable endpoint adjacency"):
+            matched_endpoint_ids = _distinct_reachable_endpoint_ids(
+                start_ids=start_ids,
+                adjacency=_adjacency_targets_from_edge_table(edge_table, edge_prefix=edge_prefix),
+                allowed_end_ids=allowed_end_ids,
+                max_hops=step.max_hops,
+            )
+    else:
+        adjacency = _endpoint_transitions_from_edge_table(edge_table, edge_prefix=edge_prefix)
+        candidates, acyclic = _bounded_endpoint_candidates(
             start_ids=start_ids,
-            adjacency=_adjacency_map_from_edge_table(edge_table, edge_prefix=edge_prefix),
+            adjacency=adjacency,
             allowed_end_ids=allowed_end_ids,
             min_hops=step.min_hops,
             max_hops=step.max_hops,
+            node_count=nodes.num_rows,
         )
+        if acyclic or not candidates:
+            matched_endpoint_ids = candidates
+        else:
+            matched_endpoint_ids = _distinct_endpoint_ids_with_relationship_uniqueness(
+                start_ids=start_ids,
+                adjacency=adjacency,
+                allowed_end_ids=candidates,
+                min_hops=step.min_hops,
+                max_hops=step.max_hops,
+            )
 
     if not matched_endpoint_ids:
         return _project_return_items_table(end_table.slice(0, 0), (return_item,))
@@ -7894,11 +7978,21 @@ def _distinct_reachable_endpoint_ids(
     seen_nodes = set(start_ids)
     for _ in range(1, max_hops + 1):
         next_frontier: set[int] = set()
-        for current_node_id in frontier:
-            for target_id in adjacency.get(current_node_id, ()):
-                if target_id in allowed_end_ids:
-                    matched_endpoint_ids.add(target_id)
-                next_frontier.add(target_id)
+        reserved_nodes = 0
+        with ExitStack() as reservation:
+            for current_node_id in frontier:
+                for target_id in adjacency.get(current_node_id, ()):
+                    if len(next_frontier) == reserved_nodes:
+                        reservation.close()
+                        reservation.enter_context(
+                            reserve_memory(
+                                FRONTIER_RESERVATION_BYTES, "reachable endpoint frontier"
+                            )
+                        )
+                        reserved_nodes += FRONTIER_RESERVATION_BYTES // 128
+                    if target_id in allowed_end_ids:
+                        matched_endpoint_ids.add(target_id)
+                    next_frontier.add(target_id)
         next_frontier.difference_update(seen_nodes)
         if not next_frontier:
             break
@@ -7907,46 +8001,137 @@ def _distinct_reachable_endpoint_ids(
     return matched_endpoint_ids
 
 
+def _bounded_endpoint_candidates(
+    *,
+    start_ids: list[int],
+    adjacency: EndpointTransitions,
+    allowed_end_ids: set[int],
+    min_hops: int,
+    max_hops: int,
+    node_count: int,
+) -> tuple[set[int], bool]:
+    """Find walk endpoints at the requested depths and check for reachable cycles."""
+    frontier = set(start_ids)
+    expanded: set[int] = set()
+    matched: set[int] = set()
+    has_cycle = False
+    for depth in range(1, max_hops + 1):
+        outgoing = sum(len(adjacency.get(source, ())) for source in frontier)
+        estimate = 96 * (len(frontier) + min(outgoing, node_count))
+        # The sets can resize when they acquire the next layer of nodes.
+        estimate += 4 * (getsizeof(expanded) + getsizeof(matched))
+        with reserve_memory(estimate, "terminal candidate expansion"):
+            if not has_cycle:
+                expanded.update(frontier)
+            frontier = {target for source in frontier for _, target, _ in adjacency.get(source, ())}
+            if not has_cycle and len(start_ids) == 1 and start_ids[0] in frontier:
+                # Returning to the only start node already proves a cycle.
+                has_cycle = True
+                expanded.clear()
+            if depth >= min_hops:
+                matched.update(frontier & allowed_end_ids)
+        if not frontier or len(matched) == len(allowed_end_ids):
+            break
+    if not has_cycle:
+        with reserve_memory(128 * len(expanded), "acyclic traversal verification"):
+            has_cycle = not _is_acyclic_expansion(expanded, adjacency)
+    return matched, not has_cycle
+
+
+def _is_acyclic_expansion(expanded: set[int], adjacency: EndpointTransitions) -> bool:
+    """Topologically eliminate sources from the subgraph that supplied outgoing edges."""
+    incoming = dict.fromkeys(expanded, 0)
+    for source in expanded:
+        for _, target, _ in adjacency.get(source, ()):
+            if target in incoming:
+                incoming[target] += 1
+    ready = [source for source, degree in incoming.items() if not degree]
+    processed = 0
+    while ready:
+        source = ready.pop()
+        processed += 1
+        for _, target, _ in adjacency.get(source, ()):
+            if target in incoming:
+                incoming[target] -= 1
+                if not incoming[target]:
+                    ready.append(target)
+    return processed == len(expanded)
+
+
 def _distinct_endpoint_ids_with_relationship_uniqueness(
     *,
     start_ids: list[int],
-    adjacency: dict[int, tuple[tuple[int, int], ...]],
+    adjacency: EndpointTransitions,
     allowed_end_ids: set[int],
     min_hops: int,
     max_hops: int,
 ) -> set[int]:
-    """Find endpoints while preserving relationship uniqueness for min-hop greater than one."""
-    matched_endpoint_ids: set[int] = set()
-    frontier: set[tuple[int, tuple[int, ...]]] = {(node_id, ()) for node_id in start_ids}
-    for hop_count in range(1, max_hops + 1):
-        next_frontier: set[tuple[int, tuple[int, ...]]] = set()
-        for current_node_id, visited_edge_ids in frontier:
-            for edge_id, target_id in adjacency.get(current_node_id, ()):
-                if edge_id in visited_edge_ids:
+    """Confirm walk candidates with a depth-first search over physical edge capacities."""
+    with reserve_memory(96 * len(allowed_end_ids) + 512 * max_hops, "distinct path search"):
+        matched: set[int] = set()
+        used: dict[int, int] = {}
+        for start_id in start_ids:
+            stack: list[tuple[int | None, Iterator[EndpointTransition]]] = [
+                (None, iter(adjacency.get(start_id, ())))
+            ]
+            while stack:
+                incoming, outgoing = stack[-1]
+                edge = next(outgoing, None)
+                if edge is None:
+                    stack.pop()
+                    if incoming is not None:
+                        if used[incoming] == 1:
+                            del used[incoming]
+                        else:
+                            used[incoming] -= 1
                     continue
-                next_visited_edge_ids = (*visited_edge_ids, edge_id)
-                if hop_count >= min_hops and target_id in allowed_end_ids:
-                    matched_endpoint_ids.add(target_id)
-                if hop_count < max_hops:
-                    next_frontier.add((target_id, next_visited_edge_ids))
-        if not next_frontier:
-            break
-        frontier = next_frontier
-    return matched_endpoint_ids
+                transition, target, capacity = edge
+                count = used.get(transition, 0)
+                # Each use of a transition consumes one of its parallel relationships.
+                if count == capacity:
+                    continue
+                depth = len(stack)
+                if depth >= min_hops and target in allowed_end_ids:
+                    matched.add(target)
+                    if len(matched) == len(allowed_end_ids):
+                        return matched
+                if depth < max_hops:
+                    used[transition] = count + 1
+                    stack.append((transition, iter(adjacency.get(target, ()))))
+        return matched
 
 
-def _adjacency_map_from_edge_table(
+def _endpoint_transitions_from_edge_table(
     edge_table: pa.Table,
     *,
     edge_prefix: str,
-) -> dict[int, tuple[tuple[int, int], ...]]:
-    """Build a compact source-id adjacency map for endpoint-only traversal."""
-    edge_ids = edge_table[f"{edge_prefix}.{_ENTITY_ID_FIELD}"].combine_chunks().to_pylist()
-    source_ids = edge_table[f"{edge_prefix}.source"].combine_chunks().to_pylist()
-    target_ids = edge_table[f"{edge_prefix}.target"].combine_chunks().to_pylist()
-    adjacency_lists: dict[int, list[tuple[int, int]]] = {}
-    for edge_id, source_id, target_id in zip(edge_ids, source_ids, target_ids, strict=True):
-        adjacency_lists.setdefault(int(source_id), []).append((int(edge_id), int(target_id)))
+) -> EndpointTransitions:
+    """Assign one transition and its edge capacity to each directed endpoint pair."""
+    source, target = f"{edge_prefix}.source", f"{edge_prefix}.target"
+    edge_id = f"{edge_prefix}.{_ENTITY_ID_FIELD}"
+    with reserve_memory(96 * edge_table.num_rows, "distinct traversal adjacency"):
+        groups = (
+            edge_table.select([source, target, edge_id])
+            .group_by([source, target])
+            .aggregate([(edge_id, "count")])
+        )
+        return _transitions_from_groups(groups, source, target, f"{edge_id}_count")
+
+
+def _transitions_from_groups(
+    groups: pa.Table, source: str, target: str, count: str
+) -> EndpointTransitions:
+
+    adjacency_lists: dict[int, list[tuple[int, int, int]]] = {}
+    for transition, (source_id, target_id, capacity) in enumerate(
+        zip(
+            groups[source].to_pylist(),
+            groups[target].to_pylist(),
+            groups[count].to_pylist(),
+            strict=True,
+        )
+    ):
+        adjacency_lists.setdefault(source_id, []).append((transition, target_id, capacity))
     return {source_id: tuple(targets) for source_id, targets in adjacency_lists.items()}
 
 
@@ -8009,8 +8194,16 @@ def _expand_pattern_variants(pattern: CompiledPattern) -> tuple[CompiledPattern,
     ):
         return (pattern,)
 
-    variants = _expand_path_steps(pattern.start, pattern.steps, 0)
-    return tuple(variants)
+    if not has_traversal():
+        return tuple(_expand_path_steps(pattern.start, pattern.steps, 0))
+    variants = math.prod(
+        (2 if step.direction == "undirected" else max(1, step.max_hops - step.min_hops + 1))
+        * max(1, len(step.rel_type_alternatives))
+        for step in pattern.steps
+    )
+    width = sum(step.max_hops for step in pattern.steps)
+    with reserve_memory(variants * (128 + 32 * width), "path pattern expansion"):
+        return tuple(_expand_path_steps(pattern.start, pattern.steps, 0))
 
 
 def _expand_path_steps(
@@ -8152,6 +8345,21 @@ def _build_query_result(
 
 
 def _build_query_result_from_table(
+    return_items: tuple[ReturnItem, ...],
+    bindings: pa.Table,
+    *,
+    entities: Mapping[str, list[Any]] | None = None,
+) -> QueryResult:
+    if has_traversal():
+        projected_entities = sum(item.field is None for item in return_items)
+        with reserve_python_rows(
+            bindings, "result materialization", extra_per_row=512 * projected_entities
+        ):
+            return _materialize_query_result(return_items, bindings, entities=entities)
+    return _materialize_query_result(return_items, bindings, entities=entities)
+
+
+def _materialize_query_result(
     return_items: tuple[ReturnItem, ...],
     bindings: pa.Table,
     *,
@@ -8735,7 +8943,7 @@ def _distinct_endpoint_range_shape(
         or return_item.variable != step.node.variable
     ):
         return None
-    if step.max_hops > 5:
+    if step.max_hops > variable_length_hop_limit():
         return None
     return (pattern, return_item)
 

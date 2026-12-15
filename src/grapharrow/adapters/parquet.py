@@ -70,6 +70,26 @@ class ParquetAdapter:
             format="parquet",
             schema=schema,
         )
+        return self._scan_dataset(dataset, columns, predicates)
+
+    def scan_materialized(
+        self,
+        table: pa.Table,
+        *,
+        columns: list[str] | None = None,
+        predicates: Sequence[ScanPredicate] = (),
+    ) -> pa.Table:
+        """Apply the same projections and predicates to a cached Parquet read."""
+        if columns is None and (not predicates or not self.filter_pushdown_enabled):
+            return table
+        return self._scan_dataset(ds.dataset(table), columns, predicates)
+
+    def _scan_dataset(
+        self,
+        dataset: ds.Dataset,
+        columns: list[str] | None,
+        predicates: Sequence[ScanPredicate],
+    ) -> pa.Table:
         expression = (
             dataset_filter(dataset.schema, predicates) if self.filter_pushdown_enabled else None
         )

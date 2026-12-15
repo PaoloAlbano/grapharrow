@@ -15,27 +15,37 @@ import pyarrow as pa  # type: ignore[import-untyped]
 
 from grapharrow.domain import DatasetFile
 
-_TableKey: TypeAlias = tuple[
-    Literal[
-        "nodes",
-        "edges",
-        "edge_topology",
-        "node_properties",
-        "node_range_properties",
-        "ana_entity_search",
-        "edge_properties",
-        "edge_endpoints",
-        "edge_range",
-        "edge_range_group",
-        "edge_topology_range",
-        "edge_topology_range_group",
-        "edge_range_endpoints",
-        "edge_range_neighbors",
-        "edge_range_properties",
-        "edge_property_payloads",
-    ],
-    tuple[DatasetFile, ...],
-]
+_TableKey: TypeAlias = (
+    tuple[
+        Literal[
+            "nodes",
+            "node_range",
+            "edges",
+            "edge_topology",
+            "node_properties",
+            "node_range_properties",
+            "ana_entity_search",
+            "edge_properties",
+            "edge_endpoints",
+            "edge_range",
+            "edge_range_group",
+            "edge_topology_range",
+            "edge_topology_range_group",
+            "edge_range_endpoints",
+            "edge_range_neighbors",
+            "adjacency_by_source",
+            "adjacency_by_dest",
+            "edge_range_properties",
+            "edge_property_payloads",
+        ],
+        tuple[DatasetFile, ...],
+    ]
+    | tuple[
+        Literal["node_property_columns", "node_property_range"],
+        tuple[DatasetFile, ...],
+        tuple[str, ...],
+    ]
+)
 _Buffer: TypeAlias = tuple[int, int]
 _MAX_CONCURRENT_LOADS = 2
 
@@ -67,8 +77,8 @@ class SnapshotTableCache:
         self._active_loads = 0
         self._loader = local()
 
-    def project_cached(self, key: _TableKey, columns: list[str]) -> pa.Table | None:
-        """Project an already cached table without triggering a full load."""
+    def project_cached(self, key: _TableKey, columns: list[str] | None = None) -> pa.Table | None:
+        """Get all or selected columns of a cached table without triggering a load."""
         if not self.max_bytes:
             return None
         with self._ready:
@@ -76,7 +86,12 @@ class SnapshotTableCache:
             if entry is None:
                 return None
             self._entries.move_to_end(key)
-            return entry.table.select(columns)
+            return entry.table if columns is None else entry.table.select(columns)
+
+    def retain(self, key: _TableKey, table: pa.Table) -> None:
+        """Offer an already loaded table to the shared cache."""
+        with self.borrow(key, lambda: table):
+            pass
 
     @contextmanager
     def borrow(self, key: _TableKey, load: Callable[[], pa.Table]) -> Iterator[pa.Table]:
@@ -147,6 +162,8 @@ class SnapshotTableCache:
             overhead = 1024 + sum(
                 sys.getsizeof(item) + sys.getsizeof(item.path) + 128 for item in key[1]
             )
+            if len(key) == 3:
+                overhead += sys.getsizeof(key[2]) + sum(sys.getsizeof(column) for column in key[2])
             # Array.buffers() can omit data such as dictionary values.
             total = table.get_total_buffer_size()
             if sum(size for _, size in buffers) != total:

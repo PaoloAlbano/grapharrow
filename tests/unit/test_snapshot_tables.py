@@ -1,5 +1,6 @@
 """Canonical table sharing must preserve snapshot and memory ownership."""
 
+import json
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -11,7 +12,10 @@ import pytest
 
 from grapharrow.adapters.snapshot_tables import SnapshotTableCache
 from grapharrow.app import build_application
+from grapharrow.config import GraphArrowSettings
 from grapharrow.domain import DatasetFile
+from grapharrow.domain.scan import ScanPredicate
+from grapharrow.repositories.graph import NODE_RANGE_SIZE
 
 
 def test_cypher_shares_snapshot_tables_across_concurrent_matches(
@@ -63,6 +67,232 @@ def test_borrowed_snapshot_tables_keep_the_published_version(tmp_path: Path) -> 
         with graph.borrow_tabular_state(snapshot=snapshot) as pinned:
             assert pinned.node_table is old.node_table
             assert pinned.node_table.num_rows == 1
+
+
+def test_native_reuses_node_projections_by_files_and_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "projections"
+    settings = GraphArrowSettings(_env_file=None, storage_backend="native")
+    writer = build_application(path, settings=settings)
+    writer.use_cases.cypher.execute(
+        "CREATE (:Person {name:'Alice', age:31}), (:Person {name:'Bob', age:28})"
+    )
+    reader = build_application(path, settings=settings)
+    graph = reader.use_cases.graph
+    original = reader.adapters.parquet.read_dataset_table
+    reads = []
+
+    def observe(paths, **kwargs):
+        reads.append(kwargs["predicates"])
+        return original(paths, **kwargs)
+
+    monkeypatch.setattr(reader.adapters.parquet, "read_dataset_table", observe)
+    before = graph.capture_snapshot()
+    alice = (ScanPredicate("name", "=", "Alice"),)
+    bob = (ScanPredicate("name", "=", "Bob"),)
+    age = (ScanPredicate("age", "=", 28),)
+
+    def names(snapshot, predicates=()):
+        return graph.load_node_property_table(
+            snapshot=snapshot, label="Person", columns=["node_id", "name"], predicates=predicates
+        )["name"].to_pylist()
+
+    assert names(before, alice) == ["Alice"]
+    assert reads == [alice]
+    assert names(before) == ["Alice", "Bob"]
+    assert names(before, bob) == ["Bob"]
+    assert reads == [alice, ()]
+    assert names(before, age) == ["Bob"]
+    assert reads == [alice, (), age]
+    writer.use_cases.cypher.execute("MATCH (n:Person {name:'Alice'}) SET n.name = 'Alicia'")
+    after = graph.capture_snapshot()
+    assert after.snapshot_id != before.snapshot_id
+    assert names(after) == ["Alicia", "Bob"]
+    assert names(before) == ["Alice", "Bob"]
+    assert reads == [alice, (), age, ()]
+
+
+def test_native_reader_reuses_unchanged_manifest_and_validation_rereads_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "snapshots"
+    settings = GraphArrowSettings(_env_file=None, storage_backend="native")
+    writer = build_application(path, settings=settings)
+    writer.use_cases.cypher.execute("CREATE (:Person {name:'Alice'})")
+    reader = build_application(path, settings=settings)
+    snapshots = reader.repositories.snapshot
+    graph = reader.use_cases.graph
+    read_at = snapshots.load_at
+    read_pointer = snapshots.try_load_current_pointer
+    calls: Counter[str] = Counter()
+
+    def observe_manifest(pointer):
+        calls["manifest"] += 1
+        return read_at(pointer)
+
+    def observe_pointer():
+        calls["pointer"] += 1
+        return read_pointer()
+
+    monkeypatch.setattr(snapshots, "load_at", observe_manifest)
+    monkeypatch.setattr(snapshots, "try_load_current_pointer", observe_pointer)
+    first = graph.capture_snapshot()
+    assert graph.capture_snapshot() is first
+    assert calls == {"pointer": 2, "manifest": 1}
+    writer.use_cases.cypher.execute("CREATE (:Person {name:'Bob'})")
+    second = graph.capture_snapshot()
+    assert second.parent_snapshot_id == first.snapshot_id
+    assert graph.capture_snapshot() is second
+    assert calls == {"pointer": 4, "manifest": 2}
+    assert reader.use_cases.admin.verify().ok
+    assert calls == {"pointer": 5, "manifest": 3}
+
+
+def test_native_projected_ranges_reload_only_the_file_changed_by_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "ranged-projections"
+    settings = GraphArrowSettings(_env_file=None, storage_backend="native")
+    writer = build_application(path, settings=settings)
+    count = NODE_RANGE_SIZE + 1
+    writer.use_cases.graph.create_nodes_bulk(
+        table=pa.table({"serial": range(1, count + 1)}), default_labels=("Probe",)
+    )
+    reader = build_application(path, settings=settings)
+    graph = reader.use_cases.graph
+    before = graph.capture_snapshot()
+    assert len(before.node_properties) == 2
+    read_table = reader.adapters.parquet.read_dataset_table
+    reads = []
+
+    def observe(paths, **kwargs):
+        reads.append(paths)
+        return read_table(paths, **kwargs)
+
+    monkeypatch.setattr(reader.adapters.parquet, "read_dataset_table", observe)
+    assert (
+        graph.load_node_property_table(
+            snapshot=before, label="Probe", columns=["node_id", "serial"]
+        ).num_rows
+        == count
+    )
+    assert reads == [[path / file.path for file in before.node_properties]]
+
+    writer.use_cases.cypher.execute(
+        "MATCH (n:Probe) WHERE id(n)=$id SET n.serial=-1", {"id": count}
+    )
+    after = graph.capture_snapshot()
+    (replacement,) = set(after.node_properties) - set(before.node_properties)
+
+    def find(snapshot, serial):
+        return graph.load_node_property_table(
+            snapshot=snapshot,
+            label="Probe",
+            columns=["node_id", "serial"],
+            predicates=(ScanPredicate("serial", "=", serial),),
+        ).to_pylist()
+
+    assert find(after, -1) == [{"node_id": count, "serial": -1}]
+    assert find(after, count) == []
+    assert find(after, 1) == [{"node_id": 1, "serial": 1}]
+    assert find(before, count) == [{"node_id": count, "serial": count}]
+    assert find(before, -1) == []
+    assert reads[-1] == [path / replacement.path]
+    assert len(reads) == 2
+
+
+def test_native_canonical_ranges_are_shared_across_pinned_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "canonical-ranges"
+    settings = GraphArrowSettings(_env_file=None, storage_backend="native")
+    writer = build_application(path, settings=settings)
+    count = NODE_RANGE_SIZE + 1
+    writer.use_cases.graph.create_nodes_bulk(
+        table=pa.table({"serial": range(1, count + 1)}), default_labels=("Probe",)
+    )
+    reader = build_application(path, settings=settings)
+    graph = reader.use_cases.graph
+    read_table = reader.adapters.parquet.read_dataset_table
+    reads = []
+
+    def observe(paths, **kwargs):
+        reads.append(paths)
+        return read_table(paths, **kwargs)
+
+    monkeypatch.setattr(reader.adapters.parquet, "read_dataset_table", observe)
+
+    with graph.borrow_tabular_state(include_edges=False) as before:
+        assert len(before.snapshot.nodes) == 2
+        assert reads == [[path / file.path for file in before.snapshot.nodes]]
+        writer.use_cases.cypher.execute(
+            "MATCH (n:Probe) WHERE id(n)=$id SET n.serial=-1", {"id": count}
+        )
+        with graph.borrow_tabular_state(include_edges=False) as after:
+            (replacement,) = set(after.snapshot.nodes) - set(before.snapshot.nodes)
+            assert reads[-1] == [path / replacement.path]
+            assert len(reads) == 2
+            old_ids = before.node_table["node_id"].chunk(0)
+            new_ids = after.node_table["node_id"].chunk(0)
+            assert old_ids.buffers()[1].address == new_ids.buffers()[1].address
+            assert json.loads(before.node_table["properties_json"][-1].as_py())["serial"] == count
+            assert json.loads(after.node_table["properties_json"][-1].as_py())["serial"] == -1
+        with graph.borrow_tabular_state(include_edges=False, snapshot=before.snapshot) as pinned:
+            assert pinned.node_table is before.node_table
+            assert len(reads) == 2
+
+
+def test_native_projected_ranges_keep_dataset_schema_reconciliation(tmp_path: Path) -> None:
+    app = build_application(
+        tmp_path, settings=GraphArrowSettings(_env_file=None, storage_backend="native")
+    )
+    nodes = (1, NODE_RANGE_SIZE + 1)
+    files = tuple(
+        DatasetFile(
+            f"derived/node_properties/Probe/range-{NODE_RANGE_SIZE}/{bucket:020d}/part.parquet",
+            1,
+            "node_properties",
+            min_key=node_id,
+            max_key=node_id,
+        )
+        for bucket, node_id in enumerate(nodes)
+    )
+    for file, data in zip(
+        files, ({"node_id": [nodes[0]], "score": [2]}, {"node_id": [nodes[1]]}), strict=True
+    ):
+        path = tmp_path / file.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        app.adapters.parquet.write_table(pa.table(data), path)
+    table = app.repositories.graph.load_node_property_table(
+        files, label="Probe", columns=["node_id", "score"]
+    )
+    assert table.to_pylist() == [
+        {"node_id": nodes[0], "score": 2},
+        {"node_id": nodes[1], "score": None},
+    ]
+    replacement = DatasetFile(
+        str(Path(files[0].path).with_name("changed.parquet")),
+        1,
+        "node_properties",
+        min_key=nodes[0],
+        max_key=nodes[0],
+    )
+    app.adapters.parquet.write_table(
+        pa.table({"node_id": [nodes[0]], "score": ["two"]}), tmp_path / replacement.path
+    )
+    changed = app.repositories.graph.load_node_property_table(
+        (replacement, files[1]), label="Probe", columns=["node_id", "score"]
+    )
+    assert changed.schema.field("score").type == pa.string()
+    assert changed.to_pylist() == [
+        {"node_id": nodes[0], "score": "two"},
+        {"node_id": nodes[1], "score": None},
+    ]
+    with pytest.raises(pa.ArrowInvalid, match="score"):
+        app.repositories.graph.load_node_property_table(
+            files[1:], label="Probe", columns=["node_id", "score"]
+        )
 
 
 def test_snapshot_table_cache_charges_borrowed_buffers_until_released() -> None:

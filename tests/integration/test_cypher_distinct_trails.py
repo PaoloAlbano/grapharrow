@@ -1,0 +1,196 @@
+"""Verify endpoint-only traversals retain directed relationship uniqueness."""
+
+from pathlib import Path
+from typing import Literal
+
+import pyarrow as pa
+import pytest
+
+from grapharrow.app import build_application
+from grapharrow.config import GraphArrowSettings
+from grapharrow.use_cases import cypher
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.mark.parametrize("backend", ["native", "delta"])
+@pytest.mark.parametrize(
+    "edges",
+    [
+        [(1, 2), (2, 1)],
+        [(1, 2), (1, 2), (2, 1)],
+        [(1, 2), (2, 3), (3, 2)],
+        [(1, 1), (1, 1), (1, 1), (1, 2), (2, 3), (3, 1), (2, 3)],
+    ],
+)
+def test_distinct_terminals_match_exhaustive_relationship_trails(
+    tmp_path: Path,
+    backend: Literal["native", "delta"],
+    edges: list[tuple[int, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if backend == "delta":
+        pytest.importorskip("deltalake")
+    app = build_application(tmp_path / "db", settings=GraphArrowSettings(storage_backend=backend))
+    graph = app.use_cases.graph
+    graph.create_nodes_bulk(table=pa.table({"serial": [1, 2, 3]}), default_labels=("Probe",))
+    graph.create_edges_bulk(
+        table=pa.table(
+            {
+                "src_id": [source for source, _ in edges],
+                "dst_id": [target for _, target in edges],
+                "rel_type": ["LINK"] * len(edges),
+            }
+        )
+    )
+    frontier: list[tuple[int, frozenset[int]]] = [(1, frozenset())]
+    endpoints: dict[int, set[int]] = {}
+    for depth in range(1, 6):
+        frontier = [
+            (target, used | {edge_id})
+            for node, used in frontier
+            for edge_id, (source, target) in enumerate(edges)
+            if source == node and edge_id not in used
+        ]
+        endpoints[depth] = {node for node, _ in frontier}
+
+    visited = []
+    expand = cypher._distinct_endpoint_ids_with_relationship_uniqueness
+
+    def observe(**kwargs):
+        visited.append((kwargs["min_hops"], kwargs["max_hops"]))
+        return expand(**kwargs)
+
+    monkeypatch.setattr(cypher, "_distinct_endpoint_ids_with_relationship_uniqueness", observe)
+    ranges = ((3, 3), (4, 4), (5, 5), (3, 5))
+    for minimum, maximum in ranges:
+        rows = app.use_cases.cypher.execute(
+            f"MATCH (a:Probe {{serial:1}})-[:LINK*{minimum}..{maximum}]->(b) "
+            "RETURN DISTINCT b.serial"
+        ).rows
+        expected = set().union(*(endpoints[depth] for depth in range(minimum, maximum + 1)))
+        assert sorted(row["b.serial"] for row in rows) == sorted(expected)
+    assert tuple(visited) == ranges
+
+
+@pytest.mark.parametrize("backend", ["native", "delta"])
+def test_acyclic_terminals_keep_depth_across_converging_paths(
+    tmp_path: Path, backend: Literal["native", "delta"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if backend == "delta":
+        pytest.importorskip("deltalake")
+    settings = GraphArrowSettings(storage_backend=backend, cypher_max_variable_length_hops=10)
+    app = build_application(tmp_path / "db", settings=settings)
+    graph = app.use_cases.graph
+    graph.create_nodes_bulk(
+        table=pa.table({"serial": list(range(1, 15))}), default_labels=("Probe",)
+    )
+    # The start has the highest ID, and the graph also contains an unreachable cycle.
+    edges = [(node, node + 1) for node in range(1, 11)]
+    edges.extend([(14, 1), (1, 2), (1, 3), (12, 13), (13, 12)])
+    graph.create_edges_bulk(
+        table=pa.table(
+            {
+                "src_id": [source for source, _ in edges],
+                "dst_id": [target for _, target in edges],
+                "rel_type": ["LINK"] * len(edges),
+            }
+        )
+    )
+
+    def fail(**_):
+        pytest.fail("Acyclic expansion should not track individual trails")
+
+    monkeypatch.setattr(cypher, "_distinct_endpoint_ids_with_relationship_uniqueness", fail)
+    for bounds, expected in (("9", [9, 10]), ("10", [10, 11]), ("9..10", [9, 10, 11])):
+        rows = app.use_cases.cypher.execute(
+            f"MATCH (a:Probe {{serial:14}})-[:LINK*{bounds}]->(b) RETURN DISTINCT b.serial"
+        ).rows
+        assert sorted(row["b.serial"] for row in rows) == expected
+
+
+@pytest.mark.parametrize("backend", ["native", "delta"])
+def test_cyclic_terminal_requires_ten_distinct_relationships(
+    tmp_path: Path, backend: Literal["native", "delta"]
+) -> None:
+    if backend == "delta":
+        pytest.importorskip("deltalake")
+    settings = GraphArrowSettings(storage_backend=backend, cypher_max_variable_length_hops=10)
+    app = build_application(tmp_path / "db", settings=settings)
+    graph = app.use_cases.graph
+    graph.create_nodes_bulk(
+        table=pa.table({"serial": list(range(1, 15))}), default_labels=("Probe",)
+    )
+    edges = [
+        edge
+        for hub, leaves in ((1, range(2, 6)), (6, range(7, 15)))
+        for leaf in leaves
+        for edge in ((hub, leaf), (leaf, hub))
+    ]
+    graph.create_edges_bulk(
+        table=pa.table(
+            {
+                "src_id": [source for source, _ in edges],
+                "dst_id": [target for _, target in edges],
+                "rel_type": ["LINK"] * len(edges),
+            }
+        )
+    )
+
+    query = "MATCH (a:Probe {serial:$hub})-[:LINK*10]->(b) RETURN DISTINCT b.serial"
+    # An even-length walk can return to either hub, but a ten-edge trail
+    # needs five different spokes.
+    assert app.use_cases.cypher.execute(query, {"hub": 1}).rows == ()
+    assert app.use_cases.cypher.execute(query, {"hub": 6}).rows == ({"b.serial": 6},)
+
+
+@pytest.mark.parametrize(
+    ("backend", "background"), [("native", 0), ("delta", 0), ("delta", 33_000)]
+)
+def test_ten_hop_hub_selects_a_frontier_by_storage_cost(
+    tmp_path: Path,
+    backend: Literal["native", "delta"],
+    background: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if backend == "delta":
+        pytest.importorskip("deltalake")
+    app = build_application(
+        tmp_path / "hub",
+        settings=GraphArrowSettings(
+            storage_backend=backend, edge_parquet_range_size=65_536 if background else 128
+        ),
+    )
+    graph = app.use_cases.graph
+    leaves = range(2, 66)
+    graph.create_nodes_bulk(
+        table=pa.table({"serial": list(range(1, 76))}), default_labels=("Probe",)
+    )
+    edges = [(1, leaf) for leaf in leaves]
+    edges.extend((leaf, 66) for leaf in leaves)
+    edges.extend((node, node + 1) for node in range(66, 74))
+    # Unreachable edges in the same type can make the selected range expensive.
+    edges.extend([(75, 74)] * (1 + background))
+    graph.create_edges_bulk(
+        table=pa.table(
+            {
+                "src_id": [source for source, _ in edges],
+                "dst_id": [target for _, target in edges],
+                "rel_type": ["LINK"] * len(edges),
+            }
+        )
+    )
+
+    scans = []
+    original = graph.load_adjacency_by_source_table
+
+    def observe(**kwargs):
+        scans.append(kwargs["rel_type"])
+        return original(**kwargs)
+
+    monkeypatch.setattr(graph, "load_adjacency_by_source_table", observe)
+    result = app.use_cases.cypher.execute(
+        "MATCH (:Probe {serial:1})-[:LINK*10]->(b) RETURN DISTINCT b.serial AS serial"
+    )
+    assert result.rows == ({"serial": 74},)
+    assert scans == (["LINK"] if background else [])

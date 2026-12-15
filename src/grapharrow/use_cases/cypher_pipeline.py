@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from functools import cmp_to_key
 from heapq import nsmallest
@@ -42,6 +43,7 @@ from grapharrow.use_cases.cypher_expression import (
     sort_key,
     truth,
 )
+from grapharrow.use_cases.cypher_memory import has_traversal, reserve_memory, reserve_python_rows
 from grapharrow.use_cases.cypher_path import PathValue
 from grapharrow.use_cases.cypher_procedures import ReadProcedure
 from grapharrow.use_cases.cypher_validation import LegacyValidator
@@ -1168,8 +1170,17 @@ class ReadRuntime:
                 self._state = graph.load_state(snapshot=self._snapshot)
             else:
                 self._state = graph.load_state()
-            self._nodes = {node.node_id: node for node in self._state.nodes}
-            self._edges = {edge.edge_id: edge for edge in self._state.edges}
+            index_memory = (
+                reserve_memory(
+                    48 * (len(self._state.nodes) + len(self._state.edges)),
+                    "graph record indexes",
+                )
+                if has_traversal()
+                else nullcontext()
+            )
+            with index_memory:
+                self._nodes = {node.node_id: node for node in self._state.nodes}
+                self._edges = {edge.edge_id: edge for edge in self._state.edges}
         return self._state
 
     def _node_by_id(self, node_id: int) -> NodeRecord:
@@ -1178,17 +1189,37 @@ class ReadRuntime:
         return self._nodes[node_id]
 
     def execute(self, query: ReadQuery) -> QueryResult:
-        if os.environ.get("GRAPHARROW_DISABLE_CYPHER_COLUMNAR", "").lower() not in {"1", "true"}:
-            from grapharrow.use_cases.cypher_columnar import ColumnarReadRuntime
+        from grapharrow.use_cases.cypher_path_limit import try_path_limit
 
-            result = ColumnarReadRuntime(self).execute(query)
-            if result is not None:
-                return result
-        rows = self.rows(query, [{}])
+        rows = try_path_limit(self, query)
+        if rows is None:
+            if os.environ.get("GRAPHARROW_DISABLE_CYPHER_COLUMNAR", "").lower() not in {
+                "1",
+                "true",
+            }:
+                from grapharrow.use_cases.cypher_columnar import ColumnarReadRuntime
+
+                result = ColumnarReadRuntime(self).execute(query)
+                if result is not None:
+                    return result
+            rows = self.rows(query, [{}])
         columns = query.columns or ()
-        return QueryResult(
-            columns, tuple({name: public_value(row[name]) for name in columns} for row in rows)
-        )
+        materialize: AbstractContextManager[None] = nullcontext()
+        if rows and has_traversal():
+            width = max(
+                sum(
+                    768 * (len(value.nodes) + len(value.relationships))
+                    if isinstance(value, PathValue)
+                    else 512
+                    for value in row.values()
+                )
+                for row in rows[:16]
+            )
+            materialize = reserve_memory(len(rows) * (width + 256), "path result materialization")
+        with materialize:
+            return QueryResult(
+                columns, tuple({name: public_value(row[name]) for name in columns} for row in rows)
+            )
 
     def rows(self, query: ReadQuery, input_rows: list[Row]) -> list[Row]:
         result = []
@@ -1341,30 +1372,40 @@ class ReadRuntime:
                     )
                     previous_columns.extend(columns)
                 table = core._filter_table_with_masks(table, masks)
-            index = {}
-            for entry in table.to_pylist():
-                binding: Row = {}
-                for variable, kind in stage.bindings.items():
-                    if variable in recorded_steps:
-                        edges = [
-                            self._edges[entry[column]]
-                            for column in recorded_steps[variable]
-                            if entry[column] is not None
-                        ]
-                        binding[variable] = edges if kind == "relationship_list" else edges[0]
-                        continue
-                    identity = entry.get(
-                        f"{variable}.__id" if kind == "node" else f"{variable}.__entity_id"
-                    )
-                    binding[variable] = (self._nodes if kind == "node" else self._edges).get(
-                        identity
-                    )
-                    if kind == "relationship_list" and binding[variable] is not None:
-                        binding[variable] = [binding[variable]]
-                for path in stage.paths:
-                    binding[path.name] = path.value(binding, self._nodes)
-                key = tuple(freeze(binding[name]) for name in shared)
-                index.setdefault(key, []).append(binding)
+            materialize = (
+                reserve_python_rows(
+                    table,
+                    "path bindings",
+                    extra_per_row=256 + 56 * sum(map(len, recorded_steps.values())),
+                )
+                if has_traversal()
+                else nullcontext()
+            )
+            with materialize:
+                index = {}
+                for entry in table.to_pylist():
+                    binding: Row = {}
+                    for variable, kind in stage.bindings.items():
+                        if variable in recorded_steps:
+                            edges = [
+                                self._edges[entry[column]]
+                                for column in recorded_steps[variable]
+                                if entry[column] is not None
+                            ]
+                            binding[variable] = edges if kind == "relationship_list" else edges[0]
+                            continue
+                        identity = entry.get(
+                            f"{variable}.__id" if kind == "node" else f"{variable}.__entity_id"
+                        )
+                        binding[variable] = (self._nodes if kind == "node" else self._edges).get(
+                            identity
+                        )
+                        if kind == "relationship_list" and binding[variable] is not None:
+                            binding[variable] = [binding[variable]]
+                    for path in stage.paths:
+                        binding[path.name] = path.value(binding, self._nodes)
+                    key = tuple(freeze(binding[name]) for name in shared)
+                    index.setdefault(key, []).append(binding)
             self._match_indexes[cache_key] = index
         output = []
         for row in rows:

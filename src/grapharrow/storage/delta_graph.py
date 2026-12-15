@@ -38,7 +38,11 @@ from grapharrow.repositories.graph import (
     edge_records_from_table,
     node_records_from_table,
 )
-from grapharrow.storage.contracts import EdgePropertySource, NodePropertyScan
+from grapharrow.storage.contracts import (
+    MAX_SELECTIVE_ADJACENCY_SOURCES,
+    EdgePropertySource,
+    NodePropertyScan,
+)
 
 _EDGE_RANGE_GROUP_SIZE = 32
 _MIN_GROUPED_EDGE_RANGES = 4 * _EDGE_RANGE_GROUP_SIZE
@@ -215,7 +219,7 @@ class DeltaGraphStore:
         for kind, ids in requested.items():
             physical = parts.get(kind)
             if not physical:
-                raise StorageError("The selected ANA edges are missing from their pinned range.")
+                raise StorageError("The selected edges are missing from their pinned range.")
             # Key the selection by immutable files so a later unrelated commit can reuse it.
             suffix = ",".join(map(str, ids))
             key = tuple(
@@ -317,15 +321,27 @@ class DeltaGraphStore:
             is not None
         ):
             return None
+        # Unordered Cypher projections can use a grouped scan. Canonical-order
+        # callers keep the per-range cache so they can reuse unchanged ranges.
+        pruned = (
+            None
+            if canonical_order
+            else _prune_endpoint_ranges(ranges, node_ids, columns, row_budget=max_rows)
+        )
+        if not canonical_order and len(node_ids) > MAX_SELECTIVE_ADJACENCY_SOURCES:
+            # Continue a wide traversal only when statistics bound the physical
+            # rows read. Otherwise use the caller's full adjacency scan once.
+            if pruned is None:
+                return None
+            counts = [file.row_count for item in pruned for file in item.files]
+            if any(count <= 0 for count in counts) or sum(counts) > max_rows:
+                return None
         expression = ds.field(columns[0]).isin(node_ids)
         if len(columns) == 2:
             expression = expression | ds.field(columns[1]).isin(node_ids)
         expression = (ds.field("rel_type") == rel_type) & expression
         # Key reusable reads by the immutable files and the complete selection.
         suffix = "/".join((quote(rel_type, safe=""), *columns, ",".join(map(str, node_ids))))
-        # Unordered Cypher projections can use a grouped scan. Canonical-order
-        # callers keep the per-range cache so they can reuse unchanged ranges.
-        pruned = None if canonical_order else _prune_endpoint_ranges(ranges, node_ids, columns)
         if pruned is not None:
             if not pruned:
                 return schema.empty_table()
@@ -684,7 +700,11 @@ def _label_projection_files(files: tuple[DatasetFile, ...], label: str) -> tuple
 
 
 def _prune_endpoint_ranges(
-    ranges: tuple[DeltaEdgeRange, ...], node_ids: tuple[int, ...], columns: tuple[str, ...]
+    ranges: tuple[DeltaEdgeRange, ...],
+    node_ids: tuple[int, ...],
+    columns: tuple[str, ...],
+    *,
+    row_budget: int,
 ) -> tuple[DeltaEdgeRange, ...] | None:
     ids = sorted(node_ids)
     selected = []
@@ -698,7 +718,13 @@ def _prune_endpoint_ranges(
                 selected.append(item)
                 break
     if len(ranges) > 1 and len(selected) * 2 > len(ranges):
-        return None
+        # A small scan of endpoint columns can cost less than building range
+        # indexes and falling back to the full graph for a dispersed frontier.
+        if (
+            len(selected) > _MAX_INDEXED_ENDPOINT_RANGES
+            or sum(file.row_count for item in selected for file in item.files) > row_budget
+        ):
+            return None
     return tuple(selected)
 
 

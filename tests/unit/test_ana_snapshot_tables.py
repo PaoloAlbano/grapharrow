@@ -27,7 +27,7 @@ def test_concurrent_ana_workflows_share_canonical_and_label_tables(
     nodes, edges, properties = (
         store.load_node_table,
         store.load_edge_table,
-        store.load_node_property_table,
+        store.load_node_property_projection,
     )
     calls: Counter[str] = Counter()
     start = Barrier(4)
@@ -51,7 +51,7 @@ def test_concurrent_ana_workflows_share_canonical_and_label_tables(
 
     monkeypatch.setattr(store, "load_node_table", load_nodes)
     monkeypatch.setattr(store, "load_edge_table", load_edges)
-    monkeypatch.setattr(store, "load_node_property_table", load_properties)
+    monkeypatch.setattr(store, "load_node_property_projection", load_properties)
     monkeypatch.setattr(ana_node_lookup, "_build_lookup", build_lookup)
 
     def open_workflow(_: int) -> GraphArrowAgentBackend:
@@ -129,8 +129,9 @@ def test_ana_can_read_a_snapshot_without_property_projections(
     app = load_grapharrow(tmp_path / "legacy-projections")
     manifest = app.repositories.snapshot.load_manifest()
     legacy = replace(manifest, node_properties=())
-    monkeypatch.setattr(app.repositories.snapshot, "load_at", lambda pointer: legacy)
+    monkeypatch.setattr(app.repositories.snapshot, "load_for_reader", lambda pointer: legacy)
     with GraphArrowAgentBackend(app) as backend:
+        assert not backend._state.snapshot.node_properties
         assert not backend._property_tables
         assert fetch(backend, "node_search", {"label": "Person", "value": "Alice"})["rows"] == [
             ["Alice"]
@@ -181,7 +182,7 @@ def test_failed_ana_open_releases_table_borrows(
 
     with monkeypatch.context() as patch:
         if failure == "read":
-            patch.setattr(app.repositories.graph, "load_node_property_table", fail)
+            patch.setattr(app.repositories.graph, "load_node_property_projection", fail)
             with GraphArrowAgentBackend(app) as backend:
                 with pytest.raises(OSError, match="Projection read failed"):
                     backend.call("node_search", {"label": "Person", "value": "Alice"})

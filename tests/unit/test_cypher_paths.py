@@ -230,3 +230,13 @@ def test_named_range_can_read_and_delete_the_write_overlay(tmp_path: Path) -> No
         ).rows
     assert rows == ({"n": 2},)
     assert db._app.use_cases.graph.load_state().nodes == ()
+
+
+def test_limited_path_uses_uncommitted_relationships(tmp_path: Path) -> None:
+    with Database(tmp_path / "db").write_transaction() as session:
+        session.query("CREATE (:A)-[:R {weight:1}]->(:B)-[:R {weight:2}]->(:C)")
+        result = session.query("MATCH p=(:A)-[:R*2]->(:C) RETURN p LIMIT 1")
+    assert [edge["properties"]["weight"] for edge in result.rows[0]["p"]["relationships"]] == [
+        1,
+        2,
+    ]

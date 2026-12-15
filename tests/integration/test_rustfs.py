@@ -1,4 +1,8 @@
-"""Verify publication and retained Native snapshots on RustFS."""
+"""Verify publication, retained snapshots and selective reads on RustFS."""
+
+import json
+import subprocess
+import sys
 
 import pyarrow as pa
 import pytest
@@ -8,6 +12,40 @@ from grapharrow.config import GraphArrowSettings
 from grapharrow.use_cases import GraphTransactionUseCase
 
 pytestmark = [pytest.mark.integration, pytest.mark.rustfs]
+
+
+def test_delta_rustfs_selective_relationship_reader_exits_cleanly(
+    rustfs_database: tuple[str, GraphArrowSettings],
+) -> None:
+    pytest.importorskip("deltalake")
+    address, settings = rustfs_database
+    settings = settings.model_copy(update={"storage_backend": "delta"})
+    writer = build_application(address, settings=settings)
+    writer.use_cases.cypher.execute("CREATE (:A)-[:LINK {weight:3}]->(:B)")
+
+    script = """
+import json
+import sys
+import pyarrow as pa
+from grapharrow.app import build_application
+from grapharrow.config import GraphArrowSettings
+
+pa.set_cpu_count(2)
+pa.set_io_thread_count(2)
+address, settings = json.load(sys.stdin)
+reader = build_application(address, settings=GraphArrowSettings(_env_file=None, **settings))
+query = "MATCH (a)-[r:LINK]->(b) WHERE id(a)=1 RETURN r.weight AS weight ORDER BY id(r) LIMIT 1"
+print(json.dumps(reader.use_cases.cypher.execute(query).rows))
+"""
+    run = subprocess.run(
+        [sys.executable, "-c", script],
+        input=json.dumps([address, settings.model_dump(mode="json")]),
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout) == [{"weight": 3}]
 
 
 def test_native_rustfs_readers_follow_commits_and_keep_previous_snapshots(

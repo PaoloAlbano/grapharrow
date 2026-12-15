@@ -2343,12 +2343,12 @@ def test_bounded_path_checks_relationship_properties_on_each_hop(tmp_path: Path)
         ).rows == tuple({"hops": hops} for hops in range(1, 6))
 
 
-def test_match_rejects_variable_length_relationships_above_five_hops(tmp_path: Path) -> None:
+def test_match_rejects_variable_length_relationships_above_ten_hops(tmp_path: Path) -> None:
     database = Database(tmp_path / "example-db")
 
     with database.read_transaction() as session:
-        with pytest.raises(QueryError, match="limited to at most 5 hops"):
-            session.query("MATCH (a)-[:KNOWS*1..6]->(b) RETURN a, b")
+        with pytest.raises(QueryError, match="limited to at most 10 hops"):
+            session.query("MATCH (a)-[:KNOWS*1..11]->(b) RETURN a, b")
 
 
 def test_match_supports_in_predicates_with_literal_lists(tmp_path: Path) -> None:

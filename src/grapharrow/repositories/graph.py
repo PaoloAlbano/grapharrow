@@ -6,11 +6,13 @@ import hashlib
 import re
 from bisect import bisect_left
 from collections import Counter
-from collections.abc import Generator, Iterable
-from contextlib import closing
+from collections.abc import Callable, Generator, Iterable
+from contextlib import ExitStack, closing
 from dataclasses import replace
+from functools import partial
+from itertools import groupby
 from pathlib import Path, PurePosixPath
-from typing import cast
+from typing import Literal, cast
 from uuid import uuid4
 
 import numpy as np
@@ -19,6 +21,7 @@ import pyarrow.compute as pc  # type: ignore[import-untyped]
 
 from grapharrow.adapters import FileSystemAdapter, ParquetAdapter, PyArrowTabularAdapter
 from grapharrow.adapters.checksum import sha256_file as _compute_sha256
+from grapharrow.adapters.snapshot_tables import SnapshotTableCache
 from grapharrow.core import DatabaseLayout, property_codec
 from grapharrow.core.errors import NotFoundError
 from grapharrow.domain import DatasetFile, SnapshotId, SnapshotManifest
@@ -139,6 +142,7 @@ class GraphRepository:
         filesystem: FileSystemAdapter | None = None,
         *,
         edge_parquet_range_size: int | None = None,
+        snapshot_tables: SnapshotTableCache | None = None,
     ) -> None:
         """Bind the layout and adapters used to read and publish canonical and derived datasets."""
         self._layout = layout
@@ -146,6 +150,7 @@ class GraphRepository:
         self._parquet = parquet_adapter or ParquetAdapter()
         self._tabular = tabular_adapter or PyArrowTabularAdapter()
         self._edge_parquet_range_size = edge_parquet_range_size
+        self._snapshot_tables = snapshot_tables
 
     def stage_edge_appends(
         self,
@@ -498,6 +503,38 @@ class GraphRepository:
 
     def load_node_table(self, files: tuple[DatasetFile, ...]) -> pa.Table:
         """Load node tables referenced by ``files`` into one Arrow table."""
+        cache = self._snapshot_tables
+        if cache is None or not cache.max_bytes or len(files) < 2 or not _node_range_files(files):
+            return self._read_node_files(files)
+
+        cached = sum(cache.project_cached(("node_range", (file,))) is not None for file in files)
+        if 2 * cached >= len(files):
+            with ExitStack() as leases:
+                return pa.concat_tables(
+                    [
+                        leases.enter_context(
+                            cache.borrow(
+                                ("node_range", (file,)), partial(self._read_node_files, (file,))
+                            )
+                        )
+                        for file in files
+                    ]
+                )
+
+        table = self._read_node_files(files)
+        # A cold read still uses one dataset scan. Register its file slices
+        # only if the manifest's disjoint bounds describe the scanned rows.
+        ranges = (
+            _node_range_slices(table, files)
+            if table.get_total_buffer_size() <= cache.max_bytes
+            else None
+        )
+        if ranges is not None:
+            for file, rows in zip(files, ranges, strict=True):
+                cache.retain(("node_range", (file,)), rows)
+        return table
+
+    def _read_node_files(self, files: tuple[DatasetFile, ...]) -> pa.Table:
 
         return self._parquet.read_dataset_table(
             [self._absolute_location(dataset_file.path) for dataset_file in files],
@@ -523,9 +560,9 @@ class GraphRepository:
     ) -> pa.Table:
         if not edge_ids or not files:
             return EDGE_PROPERTY_PAYLOAD_SCHEMA.empty_table()
-        selected = tuple(edge_ids)
+        selected = tuple(sorted(edge_ids))
         table = self._parquet.read_dataset_table(
-            [self._absolute_location(file.path) for file in files],
+            [self._absolute_location(file.path) for file in _files_covering_keys(files, selected)],
             schema=EDGE_PROPERTY_PAYLOAD_SCHEMA,
             predicates=(ScanPredicate("edge_id", "in", selected),),
         )
@@ -582,6 +619,61 @@ class GraphRepository:
             )
         ) as batches:
             return any(pc.any(pc.equal(batch["rel_type"], rel_type)).as_py() for batch in batches)
+
+    def prepare_traversal_adjacency(
+        self, snapshot: SnapshotManifest, rel_type: str, *, incoming: bool, max_rows: int
+    ) -> Callable[[tuple[int, ...]], pa.Table | None] | None:
+        """Reuse a bounded set of immutable segments across successive frontiers."""
+        if not self.has_complete_adjacency(snapshot, rel_type, incoming=incoming):
+            return None
+        files = self.adjacency_files(
+            snapshot.adjacency_by_dest if incoming else snapshot.adjacency_by_source,
+            rel_type=rel_type,
+        )
+        path_prefix = ("derived", "adjacency", "by_dest" if incoming else "by_source")
+        if any(
+            len(parts := PurePosixPath(file.path).parts) != 5 or parts[:3] != path_prefix
+            for file in files
+        ):
+            return None
+        direction: Literal["adjacency_by_dest", "adjacency_by_source"] = (
+            "adjacency_by_dest" if incoming else "adjacency_by_source"
+        )
+        column = "dst_id" if incoming else "src_id"
+        loaded: dict[DatasetFile, pa.Table] = {}
+        loaded_rows = 0
+        # The result limit counts matching edges. Reading one compressed segment
+        # can still be cheaper than rescanning the type, particularly for dense
+        # segments whose three endpoint columns fit comfortably in the cache.
+        cache_bytes = self._snapshot_tables.max_bytes if self._snapshot_tables is not None else 0
+        row_width = 8 * len(ADJACENCY_BY_SOURCE_SCHEMA)
+        segment_row_budget = max(max_rows, min(8 * 2**20, cache_bytes // 8) // row_width)
+
+        def select(node_ids: tuple[int, ...]) -> pa.Table | None:
+            nonlocal loaded_rows
+            covering = tuple(_files_covering_keys(files, node_ids))
+            missing = tuple(file for file in covering if file not in loaded)
+            new_rows = sum(file.row_count for file in missing)
+            if loaded_rows + new_rows > segment_row_budget:
+                return None
+            loaded_rows += new_rows
+            for file in missing:
+                load = partial(self._read_adjacency_segments, (file,))
+                if self._snapshot_tables is None:
+                    loaded[file] = load()
+                else:
+                    with self._snapshot_tables.borrow((direction, (file,)), load) as table:
+                        loaded[file] = table
+            keys = pa.array(node_ids, type=pa.int64())
+            tables = [
+                loaded[file].filter(pc.is_in(loaded[file][column], value_set=keys))
+                for file in covering
+            ]
+            if sum(table.num_rows for table in tables) > max_rows:
+                return None
+            return pa.concat_tables(tables) if tables else ADJACENCY_BY_SOURCE_SCHEMA.empty_table()
+
+        return select
 
     def select_adjacency(
         self,
@@ -696,6 +788,34 @@ class GraphRepository:
                         keys = tuple(sorted(set(predicate.value)))
                         files = tuple(_files_covering_keys(files, keys))
                     break
+        if not predicates and self._snapshot_tables is not None:
+            direction: Literal["adjacency_by_dest", "adjacency_by_source"] = (
+                "adjacency_by_dest" if column == "dst_id" else "adjacency_by_source"
+            )
+            segments = [
+                (
+                    file,
+                    self._snapshot_tables.project_cached(
+                        (direction, (file,)), ADJACENCY_BY_SOURCE_SCHEMA.names
+                    ),
+                )
+                for file in files
+            ]
+            if any(table is not None for _, table in segments):
+                tables: list[pa.Table] = []
+                for cached, group in groupby(segments, key=lambda entry: entry[1] is not None):
+                    if cached:
+                        tables.extend(table for _, table in group)
+                    else:
+                        tables.append(
+                            self._read_adjacency_segments(tuple(file for file, _ in group))
+                        )
+                return pa.concat_tables(tables)
+        return self._read_adjacency_segments(files, predicates)
+
+    def _read_adjacency_segments(
+        self, files: tuple[DatasetFile, ...], predicates: tuple[ScanPredicate, ...] = ()
+    ) -> pa.Table:
         return self._parquet.read_dataset_table(
             [self._absolute_location(dataset_file.path) for dataset_file in files],
             schema=ADJACENCY_BY_SOURCE_SCHEMA,
@@ -725,7 +845,7 @@ class GraphRepository:
         self, files: tuple[DatasetFile, ...], *, label: str
     ) -> pa.Table:
         """Load the full, unfiltered property projection for a shared snapshot lease."""
-        return self.load_node_property_table(files, label=label)
+        return self._read_node_property_files(self.node_property_files(files, label=label))
 
     def load_node_property_table(
         self,
@@ -737,11 +857,132 @@ class GraphRepository:
     ) -> pa.Table:
         """Load the property-projection dataset for ``label``."""
 
+        selected = self.node_property_files(files, label=label)
+        cache = self._snapshot_tables
+        if not selected or cache is None or not cache.max_bytes:
+            return self._read_node_property_files(selected, columns, predicates)
+
+        full = cache.project_cached(("node_properties", selected))
+        if full is not None:
+            return self._parquet.scan_materialized(full, columns=columns, predicates=predicates)
+        if columns is None:
+            if predicates:
+                return self._read_node_property_files(selected, predicates=predicates)
+            with cache.borrow(
+                ("node_properties", selected), partial(self._read_node_property_files, selected)
+            ) as table:
+                return table
+
+        scope: Literal["node_property_columns"] = "node_property_columns"
+        projection = (scope, selected, tuple(columns))
+        # A filter may need a column outside the requested output. In that case
+        # the Parquet predicate must still see the full schema.
+        if not all(columns.count(predicate.column) == 1 for predicate in predicates):
+            return self._read_node_property_files(selected, columns, predicates)
+        table = cache.project_cached(projection)
+        if table is not None:
+            return self._parquet.scan_materialized(table, predicates=predicates)
+
+        ranged = (
+            len(selected) > 1
+            and len(set(columns)) == len(columns)
+            and bool(_node_range_files(selected))
+        )
+        if predicates:
+            if not ranged:
+                return self._read_node_property_files(selected, columns, predicates)
+            reusable_rows = sum(
+                file.row_count
+                for file in selected
+                if self._has_cached_node_property_range(cache, file, projection[2])
+            )
+            # Keep predicate pushdown on cold and mostly changed projections.
+            if 2 * reusable_rows < sum(file.row_count for file in selected):
+                return self._read_node_property_files(selected, columns, predicates)
+
+        load = (
+            partial(self._read_cached_node_property_ranges, cache, selected, columns)
+            if ranged
+            else partial(self._read_node_property_files, selected, columns)
+        )
+        with cache.borrow(projection, load) as table:
+            return self._parquet.scan_materialized(table, predicates=predicates)
+
+    def _read_cached_node_property_ranges(
+        self, cache: SnapshotTableCache, files: tuple[DatasetFile, ...], columns: list[str]
+    ) -> pa.Table:
+        """Assemble an ordered projection while retaining its immutable ranges."""
+        selection = tuple(columns)
+        cached = sum(self._has_cached_node_property_range(cache, file, selection) for file in files)
+        if "node_id" in selection and 2 * cached < len(files):
+            table = self._read_node_property_files(files, columns)
+            ranges = (
+                _node_range_slices(table, files)
+                if table.get_total_buffer_size() <= cache.max_bytes
+                else None
+            )
+            if ranges is not None:
+                for index, (file, rows) in enumerate(zip(files, ranges, strict=True)):
+                    # The dataset schema comes from the first file. Later
+                    # slices may have been cast to match that schema.
+                    cache.retain(
+                        (
+                            "node_property_columns" if index == 0 else "node_property_range",
+                            (file,),
+                            selection,
+                        ),
+                        rows,
+                    )
+            return table
+
+        try:
+            with ExitStack() as leases:
+                first = leases.enter_context(
+                    cache.borrow(
+                        ("node_property_columns", files[:1], selection),
+                        partial(self._read_node_property_files, files[:1], columns),
+                    )
+                )
+                tables = [first]
+                for file in files[1:]:
+                    projected = cache.project_cached(("node_property_range", (file,), selection))
+                    if projected is None or not first.schema.equals(
+                        projected.schema, check_metadata=True
+                    ):
+                        projected = leases.enter_context(
+                            cache.borrow(
+                                ("node_property_columns", (file,), selection),
+                                partial(self._read_node_property_files, (file,), columns),
+                            )
+                        )
+                        if not first.schema.equals(projected.schema, check_metadata=True):
+                            break
+                    tables.append(projected)
+                else:
+                    return pa.concat_tables(tables)
+        except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
+            # A historical fragment can require the dataset scanner's schema
+            # reconciliation, including nulls for missing fields.
+            pass
+        return self._read_node_property_files(files, columns)
+
+    @staticmethod
+    def _has_cached_node_property_range(
+        cache: SnapshotTableCache, file: DatasetFile, columns: tuple[str, ...]
+    ) -> bool:
+        return (
+            cache.project_cached(("node_property_columns", (file,), columns)) is not None
+            or cache.project_cached(("node_property_range", (file,), columns)) is not None
+        )
+
+    def _read_node_property_files(
+        self,
+        files: tuple[DatasetFile, ...],
+        columns: list[str] | None = None,
+        predicates: tuple[ScanPredicate, ...] = (),
+    ) -> pa.Table:
         return self._parquet.read_dataset_table(
-            [
-                self._absolute_location(item.path)
-                for item in self.node_property_files(files, label=label)
-            ],
+            [self._absolute_location(item.path) for item in files],
             columns=columns,
             predicates=predicates,
         )
@@ -1401,6 +1642,31 @@ class GraphRepository:
 def _replace_row(table: pa.Table, position: int, replacement: pa.Table) -> pa.Table:
     """Reuse Arrow buffers outside one edited row."""
     return pa.concat_tables([table.slice(0, position), replacement, table.slice(position + 1)])
+
+
+def _node_range_slices(table: pa.Table, files: tuple[DatasetFile, ...]) -> list[pa.Table] | None:
+    if table.num_rows != sum(file.row_count for file in files):
+        return None
+    ranges = []
+    offset = 0
+    last_key = 0
+    for file in files:
+        if (
+            file.row_count <= 0
+            or file.min_key is None
+            or file.max_key is None
+            or not last_key < file.min_key <= file.max_key
+        ):
+            return None
+        rows = table.slice(offset, file.row_count)
+        identifiers = rows["node_id"]
+        bounds = pc.min_max(identifiers).as_py()
+        if identifiers.null_count or bounds != {"min": file.min_key, "max": file.max_key}:
+            return None
+        ranges.append(rows)
+        offset += file.row_count
+        last_key = file.max_key
+    return ranges
 
 
 def _can_patch_properties(entity: EdgeRecord | NodeRecord, properties: dict[str, object]) -> bool:

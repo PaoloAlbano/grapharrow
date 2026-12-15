@@ -17,6 +17,7 @@ from grapharrow.adapters.adjacency import AdjacencyIndexStore, GraphAdjacency
 from grapharrow.adapters.property_index import PropertyIndexStore
 from grapharrow.adapters.snapshot_tables import SnapshotTableCache
 from grapharrow.adapters.writer import writer_locked
+from grapharrow.config import DEFAULT_VARIABLE_LENGTH_HOPS
 from grapharrow.core import property_codec
 from grapharrow.core.errors import NotFoundError, QueryError, ReadOnlyError, SchemaError
 from grapharrow.domain import (
@@ -54,6 +55,11 @@ from grapharrow.storage.contracts import (
     StorageBackend,
 )
 from grapharrow.storage.models import PointWriteReceipt
+from grapharrow.use_cases.cypher_memory import (
+    execution_limits,
+    has_traversal,
+    reserve_memory,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +104,8 @@ class GraphStateUseCase:
         storage_backend: StorageBackend | None = None,
         read_only: bool = False,
         cypher_max_concurrent_queries: int = 0,
+        cypher_max_variable_length_hops: int = DEFAULT_VARIABLE_LENGTH_HOPS,
+        cypher_process_memory_limit_bytes: int | None = None,
         snapshot_table_cache_max_bytes: int = 64 * 1024 * 1024,
         snapshot_tables: SnapshotTableCache | None = None,
         property_index_max_bytes: int = 32 * 1024 * 1024,
@@ -126,6 +134,8 @@ class GraphStateUseCase:
         self._storage_backend = storage_backend
         self._writer = storage_backend.writer
         self.read_only = read_only
+        self._cypher_max_hops = cypher_max_variable_length_hops
+        self._cypher_process_memory_limit = cypher_process_memory_limit_bytes
         self._cypher_slots = (
             BoundedSemaphore(cypher_max_concurrent_queries)
             if cypher_max_concurrent_queries
@@ -169,10 +179,7 @@ class GraphStateUseCase:
     def cypher_query_slot(self) -> Generator[None, None, None]:
         """Admit a Cypher statement before it starts allocating query state."""
         slots = self._cypher_slots
-        if slots is None:
-            yield
-            return
-        if not slots.acquire(blocking=False):
+        if slots is not None and not slots.acquire(blocking=False):
             raise QueryError(
                 "Too many Cypher queries are running. Retry after a query completes.",
                 category="ResourceExhausted",
@@ -180,9 +187,11 @@ class GraphStateUseCase:
                 detail="ConcurrentQueryLimit",
             )
         try:
-            yield
+            with execution_limits(self._cypher_max_hops, self._cypher_process_memory_limit):
+                yield
         finally:
-            slots.release()
+            if slots is not None:
+                slots.release()
 
     def capture_snapshot(self) -> SnapshotManifest:
         """Capture a published manifest without loading canonical graph tables."""
@@ -241,8 +250,18 @@ class GraphStateUseCase:
             catalog = self._catalog_store.load_for_snapshot(snapshot)
             node_table = self._graph_store.load_node_table(snapshot.nodes)
             edge_table = self._graph_store.load_edge_table(snapshot.edges)
-            nodes = tuple(self._graph_store.node_records_from_table(node_table))
-            edges = tuple(self._graph_store.edge_records_from_table(edge_table))
+            materialize = (
+                reserve_memory(
+                    2 * (node_table.nbytes + edge_table.nbytes)
+                    + 384 * (node_table.num_rows + edge_table.num_rows),
+                    "graph record materialization",
+                )
+                if has_traversal()
+                else nullcontext()
+            )
+            with materialize:
+                nodes = tuple(self._graph_store.node_records_from_table(node_table))
+                edges = tuple(self._graph_store.edge_records_from_table(edge_table))
             return GraphState(
                 catalog=catalog,
                 snapshot=snapshot,
@@ -484,21 +503,44 @@ class GraphStateUseCase:
         return counts.get(rel_type, 0)
 
     def select_snapshot_adjacency(
-        self, rel_type: str, node_ids: tuple[int, ...], *, incoming: bool
+        self,
+        snapshot: SnapshotManifest,
+        rel_type: str,
+        node_ids: tuple[int, ...],
+        *,
+        incoming: bool,
     ) -> pa.Table | None:
         """Read a small directed frontier under one published snapshot."""
         column = "dst_id" if incoming else "src_id"
-        with self._storage_backend.borrow_current_snapshot() as snapshot:
-            if not self.has_complete_adjacency(snapshot, rel_type, incoming=incoming):
-                return None
-            return self._graph_store.select_adjacency(
-                snapshot,
-                rel_type,
-                node_ids,
-                (column,),
-                max_rows=MAX_SELECTIVE_ADJACENCY_ROWS,
-                canonical_order=False,
+        if not self.has_complete_adjacency(snapshot, rel_type, incoming=incoming):
+            return None
+        return self._graph_store.select_adjacency(
+            snapshot,
+            rel_type,
+            node_ids,
+            (column,),
+            max_rows=MAX_SELECTIVE_ADJACENCY_ROWS,
+            canonical_order=False,
+        )
+
+    def prepare_traversal_adjacency(
+        self, snapshot: SnapshotManifest, rel_type: str, *, incoming: bool
+    ) -> Callable[[tuple[int, ...]], pa.Table | None] | None:
+        """Prepare repeated frontier reads without changing the caller's snapshot."""
+        if isinstance(self._graph_store, GraphRepository):
+            return self._graph_store.prepare_traversal_adjacency(
+                snapshot, rel_type, incoming=incoming, max_rows=MAX_SELECTIVE_ADJACENCY_ROWS
             )
+        return partial(self.select_snapshot_adjacency, snapshot, rel_type, incoming=incoming)
+
+    def borrow_snapshot(self) -> AbstractContextManager[SnapshotManifest]:
+        """Hold a published version while reading its immutable datasets."""
+        return self._storage_backend.borrow_current_snapshot()
+
+    def load_edge_property_payloads(
+        self, snapshot: SnapshotManifest, edge_ids: set[int]
+    ) -> pa.Table:
+        return self._graph_store.load_edge_property_payloads(snapshot.edges, edge_ids)
 
     @writer_locked
     def create_node(

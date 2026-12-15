@@ -1,4 +1,4 @@
-"""Verify that directed ID projections can read one frontier on either backend."""
+"""Verify that directed ID and property projections can read a small frontier."""
 
 from pathlib import Path
 from typing import Literal
@@ -23,7 +23,7 @@ def hop_db(tmp_path: Path, request: pytest.FixtureRequest) -> GraphArrowApplicat
         settings=GraphArrowSettings(storage_backend=backend, edge_parquet_range_size=2),
     )
     app.use_cases.cypher.execute(
-        "CREATE (a:A)-[:LINK]->(b:B), (a)-[:LINK]->(b), (b)-[:LINK]->(b), "
+        "CREATE (a:A)-[:LINK {weight:3}]->(b:B), (a)-[:LINK {weight:1}]->(b), (b)-[:LINK]->(b), "
         "(c:C)-[:LINK]->(d:D), (c)-[:LINK]->(d), (c)-[:LINK]->(d), (c)-[:OTHER]->(a)"
     )
     return app
@@ -159,3 +159,82 @@ def test_delta_id_expand_prunes_to_the_active_edge_range_and_reuses_the_read(
             {"neighbor": 2},
         )
     assert partitions_read == [("edges-00000000000000000000",)]
+
+
+@pytest.mark.parametrize("hop_db", ["delta"], indirect=True)
+def test_delta_expand_groups_dispersed_ranges_when_the_scan_is_small(
+    hop_db: GraphArrowApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*args, **kwargs):
+        pytest.fail("Small dispersed frontiers should scan endpoint columns directly")
+
+    store = hop_db.repositories.graph
+    monkeypatch.setattr(store, "_load_range_endpoints", fail)
+    monkeypatch.setattr(store, "load_edge_table", fail)
+    query = (
+        "MATCH (a)-[r:LINK]->(b) WHERE id(a) IN [1,3] "
+        "RETURN r.weight AS weight ORDER BY id(r) LIMIT 1"
+    )
+    assert hop_db.use_cases.cypher.execute(query).rows == ({"weight": 3},)
+
+
+@pytest.mark.parametrize(
+    ("clause", "ordering", "edge_ids", "expected"),
+    [
+        ("", "id(r)", {2}, 1),
+        (" AND r.weight > 1", "id(r) DESC", {1, 2, 3}, 3),
+        ("", "r.weight DESC", {1, 2, 3}, 3),
+    ],
+)
+def test_id_expand_loads_payloads_at_the_correct_stage(
+    hop_db: GraphArrowApplication,
+    monkeypatch: pytest.MonkeyPatch,
+    clause: str,
+    ordering: str,
+    edge_ids: set[int],
+    expected: int,
+) -> None:
+    store = hop_db.repositories.graph
+    load = store.load_edge_property_payloads
+    requests = []
+
+    def observe(files, ids):
+        requests.append(ids)
+        return load(files, ids)
+
+    def fail(*args, **kwargs):
+        pytest.fail("The selective projection must not scan canonical graph tables")
+
+    monkeypatch.setattr(store, "load_edge_property_payloads", observe)
+    monkeypatch.setattr(store, "load_node_table", fail)
+    monkeypatch.setattr(store, "load_edge_table", fail)
+    bound = " IN [1,2]" if clause or ordering != "id(r)" else "=1"
+    skip = " SKIP 1" if ordering == "id(r)" else ""
+    result = hop_db.use_cases.cypher.execute(
+        f"MATCH (a)-[r:LINK]->(b) WHERE id(a){bound}{clause} "
+        f"RETURN id(b) AS neighbor, r.weight AS weight, r.absent AS missing "
+        f"ORDER BY {ordering}{skip} LIMIT 1"
+    )
+    assert result.rows == ({"neighbor": 2, "weight": expected, "missing": None},)
+    assert requests == [edge_ids]
+
+
+def test_edge_payload_uses_the_same_snapshot_as_the_adjacency(
+    hop_db: GraphArrowApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reader = build_application(hop_db.layout.root, settings=hop_db.settings)
+    store = reader.repositories.graph
+    select_adjacency = store.select_adjacency
+    query = "MATCH (a)-[r:LINK]->(b) WHERE id(a)=1 RETURN r.weight AS weight ORDER BY id(r) LIMIT 1"
+
+    def update_after_adjacency(*args, **kwargs):
+        edges = select_adjacency(*args, **kwargs)
+        hop_db.use_cases.graph.update_properties_batch(
+            node_updates=(), edge_updates=((1, "weight", 9),)
+        )
+        return edges
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "select_adjacency", update_after_adjacency)
+        assert reader.use_cases.cypher.execute(query).rows == ({"weight": 3},)
+    assert reader.use_cases.cypher.execute(query).rows == ({"weight": 9},)

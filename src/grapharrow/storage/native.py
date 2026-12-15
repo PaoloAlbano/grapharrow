@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 
 class NativeStorageBackend:
-    """Compose existing native stores without changing their layout or I/O behavior."""
+    """Compose the Native snapshot, catalog and Parquet stores."""
 
     def __init__(
         self,
@@ -73,6 +73,9 @@ class NativeStorageBackend:
         return self._maintenance
 
     def capture_snapshot(self) -> SnapshotManifest:
+        pointer = self._snapshot.try_load_current_pointer()
+        if pointer is not None:
+            return self._snapshot.load_for_reader(pointer)
         return self._catalog.bootstrap_snapshot()
 
     def borrow_current_snapshot(self) -> AbstractContextManager[SnapshotManifest]:

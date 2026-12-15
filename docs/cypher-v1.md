@@ -321,7 +321,7 @@ whether any matching edge exists, for example
 `MATCH (n) WHERE (n)-[:KNOWS* {since: 2026}]->() RETURN n`.
 The predicate needs a single matching edge, so it also accepts `*..` and
 `*1..` in that form. General path enumeration requires an explicit upper
-bound of at most five hops.
+bound within the configured traversal depth.
 
 A fixed-length pattern can bind a path in `MATCH`, `OPTIONAL MATCH`, `CREATE`
 or `MERGE`:
@@ -344,6 +344,49 @@ WHERE a.name = $name
 RETURN DISTINCT b.name
 ```
 
+For an outgoing traversal with one relationship type and a single distinct
+terminal scalar, the engine can deduplicate reached nodes at each depth.
+It checks that the traversed part of the graph is acyclic so every retained
+walk respects relationship uniqueness. If the check finds a cycle, the
+reached nodes become candidates. A depth-first search verifies them while
+tracking the relationships used by the current trail. It stops when every
+candidate has a valid trail or the search is exhausted.
+
+Native and Delta can read just the relevant adjacency ranges for small
+neighborhoods in these endpoint queries and in simple typed path projections.
+Later hops can still use selective reads when many frontier nodes are located
+in a small set of storage ranges. The engine can use a full adjacency scan
+when the selected ranges are expensive or the snapshot lacks sufficient
+metadata. Both strategies use the same snapshot and traversal rules.
+
+A simple `MATCH p = ... RETURN p LIMIT n` can stop after producing the
+requested paths. This applies to one bounded variable-length segment
+with optional static node filters, a projection of the path alone, and
+an unordered limit supplied as an integer literal or parameter.
+Direction, parallel relationships and relationship
+uniqueness are preserved. `LIMIT 0` returns the empty projection before
+expanding the graph.
+
+Embedded Python callers can use `Database.path_pages()` to consume the same
+unordered path query a page at a time. The context pins one snapshot until it
+exits, so later pages see the same nodes and relationships even if a writer
+publishes a new snapshot. Each page is a `QueryResult`. An optional Cypher
+`LIMIT` applies to the whole cursor, and omitting it allows all paths to be
+consumed. The page size bounds the number of paths produced per page. The
+engine prepares the traversal adjacency for the cursor and can retain up to
+1 MiB of relationship payloads for reuse across its pages.
+
+```python
+with db.path_pages(
+    "MATCH p = (:Person {name: $name})-[:KNOWS*1..10]->() RETURN p",
+    {"name": "Ana"},
+    page_size=25,
+) as pages:
+    for page in pages:
+        for row in page.rows:
+            print(row["p"])
+```
+
 A named path in `MATCH` or `OPTIONAL MATCH` can include bounded
 variable-length segments. Each segment can bind its relationships to a list.
 The path retains all intermediate nodes and edges in traversal order.
@@ -360,8 +403,11 @@ bound defaults to one. An explicit zero-hop segment binds both endpoints
 to the same node and produces an empty relationship list. An empty interval
 such as `*2..1` matches no paths. `OPTIONAL MATCH` preserves each input row
 and binds newly introduced values to `null` in that case. Each variable-length
-segment has an upper limit of five hops. Ranges without an upper bound
-remain unsupported.
+segment has a default upper limit of ten hops. To lower the instance limit,
+set `GRAPHARROW_CYPHER_MAX_VARIABLE_LENGTH_HOPS` to a value from 1 through 9.
+For example, set it to 5 to retain the previous default. The read-only MCP
+tool also applies its own five-hop ceiling to the complete pattern chain.
+General path enumeration requires an explicit upper bound.
 
 In `MATCH` and `OPTIONAL MATCH`, both `-[:KNOWS]-` and `<-[:KNOWS]->` match
 stored relationships in either direction. A named path retains the original
@@ -372,13 +418,37 @@ row, applying an optional `WHERE`, and projecting one value per match. They
 reuse outer bindings and keep new node, relationship and path variables local.
 A match whose projected value is null contributes a null element. With no
 matches, the result is an empty list. Variable-length segments follow the
-same five-hop limit as `MATCH`.
+same configured depth as `MATCH`.
 
 ```cypher
 MATCH (p:Person)
 RETURN p.name AS name,
        [(p)-[:KNOWS]->(friend) WHERE friend.age >= 18 | friend.name] AS adultFriends
 ```
+
+### Traversal memory pressure
+
+Before a potentially large variable-length expansion, GraphArrow estimates
+the allocation from the current frontier, edge multiplicities and row
+width. It also checks memory when growing distinct path frontiers or
+materializing traversal results. Queries in the same process coordinate
+their in-flight estimates. If another allocation can finish, the guard
+can briefly wait and check again. For autocommit reads on the distinct
+endpoint traversal path, GraphArrow can release the intermediate frontier
+when other traversals are active, then queue one retry on the same pinned
+snapshot. Queued expansions start in arrival order, one at a time, after
+active expansions drain. A traversal can wait in this queue for up to 30
+seconds. An isolated allocation that still cannot fit or a queue timeout
+returns `ResourceExhausted` with detail `MemoryPressure`.
+
+On Linux the guard uses available host memory and the effective cgroup
+memory limits and usage. On macOS it estimates available host memory.
+On Linux and macOS, `GRAPHARROW_CYPHER_PROCESS_MEMORY_LIMIT_BYTES` can set
+an additional ceiling measured against the process resident memory. The
+guard leaves headroom for the runtime and uses estimates for operations
+it can observe. Keep an appropriate process or container memory limit for
+the deployment. Result limits apply at projection and can still leave
+substantial work during traversal.
 
 ## Write queries
 

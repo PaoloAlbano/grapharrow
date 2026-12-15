@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import Lock
 from typing import Any, cast
 from uuid import uuid4
 
@@ -47,6 +48,8 @@ class SnapshotRepository:
             layout.root, self._filesystem, read_only=read_only, lock_dir=writer_lock_dir
         )
         self._idempotency = IdempotencyIndex(layout.root, self._filesystem)
+        self._read_manifest_lock = Lock()
+        self._read_manifest: tuple[CurrentSnapshotPointer, SnapshotManifest] | None = None
 
     @property
     def writer(self) -> WriterCoordinator:
@@ -252,6 +255,18 @@ class SnapshotRepository:
         if manifest.snapshot_id != pointer.snapshot_id:
             raise StorageError("Snapshot manifest does not match the published head.")
         return manifest
+
+    def load_for_reader(self, pointer: CurrentSnapshotPointer) -> SnapshotManifest:
+        """Reuse a published manifest after the caller reads the current pointer."""
+        if _is_legacy_manifest_path(pointer.manifest_path):
+            return self.load_at(pointer)
+        with self._read_manifest_lock:
+            cached = self._read_manifest
+            if cached is not None and cached[0] == pointer:
+                return cached[1]
+            manifest = self.load_at(pointer)
+            self._read_manifest = (pointer, manifest)
+            return manifest
 
     def _load_entry(self, path: str) -> _SnapshotEntry:
         try:
