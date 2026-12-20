@@ -6,7 +6,7 @@ import hashlib
 import re
 from bisect import bisect_left
 from collections import Counter
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Generator, Iterable
 from contextlib import ExitStack, closing
 from dataclasses import replace
 from functools import partial
@@ -30,6 +30,11 @@ from grapharrow.domain.records import EdgeRecord as EdgeRecord
 from grapharrow.domain.records import NodeRecord as NodeRecord
 from grapharrow.domain.scan import ScanPredicate
 from grapharrow.domain.snapshot import DatasetKind
+from grapharrow.repositories.adjacency import (
+    ADJACENCY_BY_SOURCE_SCHEMA as ADJACENCY_BY_SOURCE_SCHEMA,
+)
+from grapharrow.repositories.adjacency import ADJACENCY_ROW_GROUP_SIZE, AdjacencyRowGroupReader
+from grapharrow.storage.contracts import TraversalAdjacency
 from grapharrow.storage.models import EdgePropertyPatch, NodePropertyPatch
 from grapharrow.storage.models import PersistedGraph as PersistedGraph
 
@@ -56,14 +61,6 @@ EDGE_PROPERTY_PAYLOAD_SCHEMA = pa.schema(
 )
 
 NODE_LABEL_SCHEMA = pa.schema([("node_id", pa.int64())])
-
-ADJACENCY_BY_SOURCE_SCHEMA = pa.schema(
-    [
-        ("src_id", pa.int64()),
-        ("dst_id", pa.int64()),
-        ("edge_id", pa.int64()),
-    ]
-)
 
 _EDGE_RANGE_PATH = re.compile(
     r"data/edges/range-([1-9][0-9]*)/([0-9]+)/snapshot-[0-9]+(?:-[0-9a-f]{32})?\.parquet"
@@ -151,6 +148,9 @@ class GraphRepository:
         self._tabular = tabular_adapter or PyArrowTabularAdapter()
         self._edge_parquet_range_size = edge_parquet_range_size
         self._snapshot_tables = snapshot_tables
+        self._adjacency_reader = AdjacencyRowGroupReader(
+            self._parquet, snapshot_tables, self._absolute_location
+        )
 
     def stage_edge_appends(
         self,
@@ -622,8 +622,8 @@ class GraphRepository:
 
     def prepare_traversal_adjacency(
         self, snapshot: SnapshotManifest, rel_type: str, *, incoming: bool, max_rows: int
-    ) -> Callable[[tuple[int, ...]], pa.Table | None] | None:
-        """Reuse a bounded set of immutable segments across successive frontiers."""
+    ) -> TraversalAdjacency | None:
+        """Prepare immutable row-group reads scoped to one pinned snapshot."""
         if not self.has_complete_adjacency(snapshot, rel_type, incoming=incoming):
             return None
         files = self.adjacency_files(
@@ -636,44 +636,15 @@ class GraphRepository:
             for file in files
         ):
             return None
-        direction: Literal["adjacency_by_dest", "adjacency_by_source"] = (
-            "adjacency_by_dest" if incoming else "adjacency_by_source"
-        )
         column = "dst_id" if incoming else "src_id"
-        loaded: dict[DatasetFile, pa.Table] = {}
-        loaded_rows = 0
-        # The result limit counts matching edges. Reading one compressed segment
-        # can still be cheaper than rescanning the type, particularly for dense
-        # segments whose three endpoint columns fit comfortably in the cache.
-        cache_bytes = self._snapshot_tables.max_bytes if self._snapshot_tables is not None else 0
-        row_width = 8 * len(ADJACENCY_BY_SOURCE_SCHEMA)
-        segment_row_budget = max(max_rows, min(8 * 2**20, cache_bytes // 8) // row_width)
-
-        def select(node_ids: tuple[int, ...]) -> pa.Table | None:
-            nonlocal loaded_rows
-            covering = tuple(_files_covering_keys(files, node_ids))
-            missing = tuple(file for file in covering if file not in loaded)
-            new_rows = sum(file.row_count for file in missing)
-            if loaded_rows + new_rows > segment_row_budget:
-                return None
-            loaded_rows += new_rows
-            for file in missing:
-                load = partial(self._read_adjacency_segments, (file,))
-                if self._snapshot_tables is None:
-                    loaded[file] = load()
-                else:
-                    with self._snapshot_tables.borrow((direction, (file,)), load) as table:
-                        loaded[file] = table
-            keys = pa.array(node_ids, type=pa.int64())
-            tables = [
-                loaded[file].filter(pc.is_in(loaded[file][column], value_set=keys))
-                for file in covering
-            ]
-            if sum(table.num_rows for table in tables) > max_rows:
-                return None
-            return pa.concat_tables(tables) if tables else ADJACENCY_BY_SOURCE_SCHEMA.empty_table()
-
-        return select
+        return self._adjacency_reader.prepare(
+            files,
+            partial(_files_covering_keys, files),
+            incoming=incoming,
+            max_rows=max_rows,
+            read_segments=self._read_adjacency_segments,
+            scan_segments=lambda segments: self._load_segments(segments, column, ()),
+        )
 
     def select_adjacency(
         self,
@@ -1502,7 +1473,7 @@ class GraphRepository:
         )
         final_path = self._join(final_dir, rel_type, filename)
         self._filesystem.create_dir(self._parent(final_path))
-        self._parquet.write_table(table, final_path)
+        self._parquet.write_table(table, final_path, row_group_size=ADJACENCY_ROW_GROUP_SIZE)
         keys = table[column]
         return _dataset_file_for(
             path=final_path,

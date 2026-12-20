@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeAlias, runtime_checkable
 
@@ -40,6 +41,15 @@ from grapharrow.storage.models import (
 NodePropertyScan: TypeAlias = Callable[[list[str] | None, tuple[ScanPredicate, ...]], pa.Table]
 MAX_SELECTIVE_ADJACENCY_SOURCES = 32
 MAX_SELECTIVE_ADJACENCY_ROWS = 32_768
+
+
+@dataclass(frozen=True, slots=True)
+class TraversalAdjacency:
+    """One traversal's selective reader and optional prepared full scan."""
+
+    select: Callable[[tuple[int, ...]], pa.Table | None]
+    scan: Callable[[], pa.Table | None] | None = None
+
 
 if TYPE_CHECKING:
     from grapharrow.use_cases.graph import GraphState

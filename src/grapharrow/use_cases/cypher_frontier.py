@@ -22,13 +22,13 @@ def select_reachable_adjacency(
     *,
     incoming: bool = False,
 ) -> pa.Table | None:
-    """Return all edges from reachable sources within the expansion depth."""
+    """Return the reachable neighborhood or a prepared scan of its relationship type."""
     if not starts:
         return ADJACENCY_BY_SOURCE_SCHEMA.empty_table()
     if len(starts) > MAX_SELECTIVE_ADJACENCY_SOURCES:
         return None
-    select = graph.prepare_traversal_adjacency(snapshot, rel_type, incoming=incoming)
-    if select is None:
+    reader = graph.prepare_traversal_adjacency(snapshot, rel_type, incoming=incoming)
+    if reader is None:
         return None
     frontier = set(starts)
     expanded: set[int] = set()
@@ -40,9 +40,9 @@ def select_reachable_adjacency(
             break
         # A wide frontier can still be cheap when its IDs share a few physical
         # ranges. Each storage reader decides whether the next scan is bounded.
-        edges = select(tuple(sorted(frontier)))
+        edges = reader.select(tuple(sorted(frontier)))
         if edges is None:
-            return None
+            return reader.scan() if reader.scan is not None else None
         row_count += edges.num_rows
         if row_count > MAX_SELECTIVE_ADJACENCY_ROWS:
             return None

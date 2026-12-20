@@ -53,6 +53,7 @@ from grapharrow.storage.contracts import (
     NodePropertyScan,
     SnapshotStore,
     StorageBackend,
+    TraversalAdjacency,
 )
 from grapharrow.storage.models import PointWriteReceipt
 from grapharrow.use_cases.cypher_memory import (
@@ -525,13 +526,15 @@ class GraphStateUseCase:
 
     def prepare_traversal_adjacency(
         self, snapshot: SnapshotManifest, rel_type: str, *, incoming: bool
-    ) -> Callable[[tuple[int, ...]], pa.Table | None] | None:
+    ) -> TraversalAdjacency | None:
         """Prepare repeated frontier reads without changing the caller's snapshot."""
         if isinstance(self._graph_store, GraphRepository):
             return self._graph_store.prepare_traversal_adjacency(
                 snapshot, rel_type, incoming=incoming, max_rows=MAX_SELECTIVE_ADJACENCY_ROWS
             )
-        return partial(self.select_snapshot_adjacency, snapshot, rel_type, incoming=incoming)
+        return TraversalAdjacency(
+            partial(self.select_snapshot_adjacency, snapshot, rel_type, incoming=incoming)
+        )
 
     def borrow_snapshot(self) -> AbstractContextManager[SnapshotManifest]:
         """Hold a published version while reading its immutable datasets."""

@@ -43,6 +43,26 @@ class ParquetAdapter:
         filesystem, normalized_path = self._filesystem.resolve(path)
         pq.write_table(table, normalized_path, filesystem=filesystem, **kwargs)
 
+    def read_file_metadata(self, path: str | Path) -> pq.FileMetaData:
+        """Read a Parquet footer without decoding its rows."""
+        filesystem, normalized_path = self._filesystem.resolve(path)
+        return pq.read_metadata(normalized_path, filesystem=filesystem)
+
+    def read_row_groups(
+        self,
+        path: str | Path,
+        indices: list[int],
+        *,
+        metadata: pq.FileMetaData,
+        columns: list[str],
+    ) -> pa.Table:
+        """Coalesce reads for selected row groups using an already opened footer."""
+        filesystem, normalized_path = self._filesystem.resolve(path)
+        with pq.ParquetFile(
+            normalized_path, filesystem=filesystem, metadata=metadata, pre_buffer=True
+        ) as reader:
+            return reader.read_row_groups(indices, columns=columns)
+
     def read_dataset_table(
         self,
         paths: list[str | Path],

@@ -45,6 +45,7 @@ _TableKey: TypeAlias = (
         tuple[DatasetFile, ...],
         tuple[str, ...],
     ]
+    | tuple[Literal["adjacency_row_group"], tuple[DatasetFile, ...], tuple[int]]
 )
 _Buffer: TypeAlias = tuple[int, int]
 _MAX_CONCURRENT_LOADS = 2

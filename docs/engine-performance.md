@@ -269,6 +269,18 @@ Small endpoint sets are passed to the Parquet reader and checked again in
 Arrow. Snapshots without complete applicable adjacency retain the canonical
 read path.
 
+Native writes new adjacency segments with Parquet row groups of up to
+16,384 rows. Eligible bounded variable-length Cypher traversals use the endpoint
+min/max statistics to decide which groups to decode. The reader switches to
+a broader scan when the frontier covers most compressed data or exceeds its
+decoded row allowance. If adding a frontier would exceed the allowance, the
+traversal releases row groups outside that frontier. Those groups can still be
+reused through the shared snapshot cache. Cumulative reads count toward the scan
+decision, including groups reread after cache eviction. A broader scan can reuse
+footers and groups already read by the traversal. Single-group segments and segments without usable
+statistics are read as whole files. Appends update touched segments, and
+`grapharrow compact` rebuilds the adjacency indexes in the current layout.
+
 Set `GRAPHARROW_CYPHER_MAX_CONCURRENT_QUERIES` to a positive value to limit
 running Cypher statements in one application. At saturation, the next
 statement fails before it starts reading the graph. REST reports HTTP 503 and
