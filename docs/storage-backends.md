@@ -147,12 +147,13 @@ A caller that knows the oldest snapshot still in use can include it with
 `--protect-from-snapshot-id`. The preview uses one captured history and
 preserves it in storage.
 
-Set `GRAPHARROW_DELTA_CHECKPOINT_INTERVAL` to choose the number of commits
-between automatic checkpoints when initializing a new Delta database.
-GraphArrow stores the interval in the Delta table so replicas use the same
-value. Without an explicit value it uses the Delta library default. Shorter
-intervals reduce the amount of log replay on table open and create more
-checkpoint files.
+New Delta databases create an automatic checkpoint every eight commits by
+default. Set `GRAPHARROW_DELTA_CHECKPOINT_INTERVAL` before initialization to
+choose a different interval. GraphArrow stores the interval in the Delta
+table so all replicas use the same value. Existing tables keep their
+configured interval. Tables without one continue to use the Delta library
+default. Shorter intervals reduce the amount of log replay on table open
+and create more checkpoint files.
 
 ### Incremental snapshot refresh
 

@@ -33,7 +33,7 @@ class GraphArrowSettings(BaseSettings):
     delta_managed_retention: bool = Field(default=False)
     delta_replica_id: str | None = Field(default=None, min_length=1, max_length=255)
     delta_checkpoint_interval: int | None = Field(
-        default=None,
+        default=8,
         ge=1,
         le=2**31 - 1,
         description="Commits between automatic checkpoints for new Delta databases.",

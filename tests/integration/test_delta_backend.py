@@ -172,6 +172,45 @@ def test_managed_delta_ana_opens_while_the_local_writer_lock_is_held(tmp_path: P
     assert inventory.retention is not None and inventory.retention.active_pins == 0
 
 
+@pytest.mark.parametrize(
+    ("bootstrap_overrides", "expected_interval", "expected_checkpoint"),
+    [
+        pytest.param({}, "8", 7, id="new"),
+        pytest.param({"delta_checkpoint_interval": None}, None, None, id="legacy"),
+    ],
+)
+def test_delta_default_checkpoint_interval_applies_at_creation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bootstrap_overrides: dict[str, int | None],
+    expected_interval: str | None,
+    expected_checkpoint: int | None,
+) -> None:
+    pytest.importorskip("deltalake")
+    from deltalake import DeltaTable
+
+    monkeypatch.delenv("GRAPHARROW_DELTA_CHECKPOINT_INTERVAL", raising=False)
+    settings = GraphArrowSettings(storage_backend="delta", _env_file=None)
+    writer = build_application(tmp_path, settings=settings.model_copy(update=bootstrap_overrides))
+    writer.use_cases.cypher.execute(CREATE, {"name": "Graph"})
+    for since in range(2021, 2026):
+        writer.use_cases.cypher.execute(SET_EDGE, {"id": 1, "since": since})
+
+    inventory = writer.use_cases.admin.storage_inventory()
+    assert inventory.delta_version == 6
+    assert inventory.latest_checkpoint_version is None
+
+    replica = build_application(tmp_path, settings=settings)
+    replica.use_cases.cypher.execute(SET_EDGE, {"id": 1, "since": 2026})
+
+    table = DeltaTable(str(replica.layout.delta_dir))
+    assert table.metadata().configuration.get("delta.checkpointInterval") == expected_interval
+    inventory = replica.use_cases.admin.storage_inventory()
+    assert inventory.delta_version == 7
+    assert inventory.latest_checkpoint_version == expected_checkpoint
+    assert inventory.commits_since_checkpoint == (0 if expected_checkpoint is not None else 8)
+
+
 @pytest.mark.parametrize("delta_database", ["local"], indirect=True)
 def test_delta_checkpoint_interval_is_persisted_for_all_replicas(
     delta_database: tuple[str | Path, GraphArrowSettings], monkeypatch: pytest.MonkeyPatch
