@@ -130,8 +130,8 @@ class _BoltPackstreamCodec:
             if not 0 <= len(value.fields) <= 15:
                 raise ValueError("Only tiny structures are supported.")
             structure_payload = bytearray([0xB0 | len(value.fields), value.signature])
-            for field in value.fields:
-                structure_payload.extend(self.encode(field))
+            for item in value.fields:
+                structure_payload.extend(self.encode(item))
             return bytes(structure_payload)
         raise TypeError(f"Unsupported PackStream value: {type(value)!r}")
 
