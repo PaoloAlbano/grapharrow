@@ -42,6 +42,7 @@ from grapharrow.storage.contracts import (
     MAX_SELECTIVE_ADJACENCY_SOURCES,
     EdgePropertySource,
     NodePropertyScan,
+    TraversalAdjacency,
 )
 
 _EDGE_RANGE_GROUP_SIZE = 32
@@ -49,6 +50,7 @@ _MIN_GROUPED_EDGE_RANGES = 4 * _EDGE_RANGE_GROUP_SIZE
 _EDGE_PROPERTY_COLUMNS = ["rel_type", "properties_json"]
 _ENDPOINT_COLUMNS = ["src_id", "dst_id"]
 _MAX_INDEXED_ENDPOINT_RANGES = 256
+_ESTIMATED_TOPOLOGY_ROW_BYTES = 32
 _ENDPOINT_RANGE_SAMPLE = 4
 
 
@@ -296,6 +298,72 @@ class DeltaGraphStore:
 
     def has_relationship_type(self, snapshot: SnapshotManifest, rel_type: str) -> bool:
         return rel_type in self.relationship_types(snapshot)
+
+    def prepare_traversal_adjacency(
+        self, snapshot: SnapshotManifest, rel_type: str, *, incoming: bool, max_rows: int
+    ) -> TraversalAdjacency | None:
+        """Reuse a bounded group of physical ranges across hops of one pinned traversal."""
+        if not self.has_complete_adjacency(snapshot, rel_type, incoming=incoming):
+            return None
+        column = "dst_id" if incoming else "src_id"
+        selective = partial(
+            self.select_adjacency,
+            snapshot,
+            rel_type,
+            columns=(column,),
+            max_rows=max_rows,
+            canonical_order=False,
+        )
+        if not self._filter_pushdown_enabled or not self._snapshot_tables.max_bytes:
+            return TraversalAdjacency(selective)
+        ranges = self._edge_ranges(snapshot.snapshot_id)
+        if not ranges:
+            return TraversalAdjacency(selective)
+        # A decoded topology row holds three int64 values and a type string.
+        # Bound the working set by both the graph size and the shared cache.
+        row_budget = min(
+            sum(file.row_count for item in ranges for file in item.files) // 2,
+            self._snapshot_tables.max_bytes // (2 * _ESTIMATED_TOPOLOGY_ROW_BYTES),
+        )
+        loaded: dict[str, pa.Table] = {}
+        loaded_rows = 0
+
+        def select(node_ids: tuple[int, ...]) -> pa.Table | None:
+            nonlocal loaded_rows
+            if not loaded and len(node_ids) <= MAX_SELECTIVE_ADJACENCY_SOURCES:
+                return selective(node_ids)
+            pruned = _prune_endpoint_ranges(ranges, node_ids, (column,), row_budget=max_rows)
+            if pruned is None:
+                return None
+            if not pruned:
+                return ADJACENCY_BY_SOURCE_SCHEMA.empty_table()
+            missing = [item for item in pruned if item.partition not in loaded]
+            counts = [file.row_count for item in missing for file in item.files]
+            new_rows = sum(counts)
+            if not loaded and new_rows <= max_rows:
+                return selective(node_ids)
+            if (
+                any(count <= 0 for count in counts)
+                or loaded_rows + new_rows > row_budget
+                or len(loaded) + len(missing) > _MAX_INDEXED_ENDPOINT_RANGES
+            ):
+                return None
+            for item in missing:
+                with self._borrow_edge_range(
+                    snapshot.snapshot_id, item, EDGE_TOPOLOGY_SCHEMA
+                ) as table:
+                    loaded[item.partition] = table
+            loaded_rows += new_rows
+            topology = pa.concat_tables([loaded[item.partition] for item in pruned])
+            mask = pc.and_(
+                pc.equal(topology["rel_type"], rel_type),
+                pc.is_in(topology[column], value_set=pa.array(node_ids, type=pa.int64())),
+            )
+            if (pc.sum(mask).as_py() or 0) > max_rows:
+                return None
+            return topology.select(ADJACENCY_BY_SOURCE_SCHEMA.names).filter(mask)
+
+        return TraversalAdjacency(select)
 
     def select_adjacency(
         self,

@@ -311,3 +311,61 @@ def test_ten_hop_hub_selects_a_frontier_by_storage_cost(
     )
     assert result.rows == ({"serial": 74},)
     assert scans == (["LINK"] if background else [])
+
+
+def test_delta_wide_frontier_reuses_pruned_ranges_across_hops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("deltalake")
+    from grapharrow.storage.delta_graph import DeltaGraphStore
+
+    width = 16_384
+    app = build_application(
+        tmp_path / "hub",
+        settings=GraphArrowSettings(storage_backend="delta", edge_parquet_range_size=width),
+    )
+    graph = app.use_cases.graph
+    graph.create_nodes_bulk(
+        table=pa.table({"serial": list(range(1, 77))}), default_labels=("Probe",)
+    )
+    # Three ranges overlap the second frontier. Only the first contains the
+    # hub. The remaining three ranges contain disconnected background edges.
+    edges = [(1, leaf) for leaf in range(2, 66)]
+    edges.extend((node, node + 1) for node in range(66, 74))
+    for index, leaves in enumerate((range(2, 24), range(24, 46), range(46, 66)), start=1):
+        edges.extend((leaf, 66) for leaf in leaves)
+        edges.extend([(75, 76)] * (width * index - len(edges)))
+    edges.extend([(75, 76)] * (3 * width))
+    graph.create_edges_bulk(
+        table=pa.table(
+            {
+                "src_id": [source for source, _ in edges],
+                "dst_id": [target for _, target in edges],
+                "rel_type": ["LINK"] * len(edges),
+            }
+        )
+    )
+
+    store = app.repositories.graph
+    assert isinstance(store, DeltaGraphStore)
+    read = store._read_partition
+    partitions = []
+
+    def observe(snapshot_id, kind, *args, **kwargs):
+        if kind.startswith("edges"):
+            partitions.append(kind)
+        return read(snapshot_id, kind, *args, **kwargs)
+
+    monkeypatch.setattr(store, "_read_partition", observe)
+    query = "MATCH (:Probe {serial:1})-[:LINK*10]->(b:Probe) RETURN DISTINCT b.serial AS serial"
+    assert app.use_cases.cypher.execute(query).rows == ({"serial": 74},)
+    assert partitions == [f"edges-{index:020d}" for index in range(3)]
+    assert app.use_cases.cypher.execute(query).rows == ({"serial": 74},)
+    assert len(partitions) == 3
+
+    # A wider physical scan still respects the caller's limit on matching rows.
+    reader = store.prepare_traversal_adjacency(
+        graph.capture_snapshot(), "LINK", incoming=False, max_rows=63
+    )
+    assert reader is not None
+    assert reader.select(tuple(range(2, 66))) is None

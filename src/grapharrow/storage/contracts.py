@@ -161,6 +161,10 @@ class GraphStore(Protocol):
         """Return the manifest's per-type adjacency counts when names can be resolved."""
         ...
 
+    def prepare_traversal_adjacency(
+        self, snapshot: SnapshotManifest, rel_type: str, *, incoming: bool, max_rows: int
+    ) -> TraversalAdjacency | None: ...
+
     def select_adjacency(
         self,
         snapshot: SnapshotManifest,
