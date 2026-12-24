@@ -10,7 +10,7 @@ import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 
-import orjson
+import meteorjson as orjson
 
 Payload = dict[str, object]
 Encoder = Callable[[Payload], str | bytes]
@@ -30,7 +30,7 @@ class BenchmarkResult:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Benchmark stdlib json vs orjson for tabular nested join payloads."
+        description="Benchmark stdlib json vs meteorjson for tabular nested join payloads."
     )
     parser.add_argument("--rows", type=int, default=50_000, help="Number of payload rows.")
     parser.add_argument("--repeats", type=int, default=7, help="Measured runs per encoder.")
@@ -40,8 +40,8 @@ def main() -> None:
     payloads = build_payloads(args.rows)
     encoders: dict[str, Encoder] = {
         "stdlib_json_dumps": json.dumps,
-        "orjson_dumps_decode": lambda value: orjson.dumps(value).decode("utf-8"),
-        "orjson_dumps_bytes": orjson.dumps,
+        "meteorjson_dumps_decode": lambda value: orjson.dumps(value).decode("utf-8"),
+        "meteorjson_dumps_bytes": orjson.dumps,
     }
 
     results: list[BenchmarkResult] = []

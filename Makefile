@@ -56,7 +56,7 @@ help:
 	@printf "  make benchmark-backends          Run the backend comparison benchmark\n"
 	@printf "  make benchmark-cypher-engine     Run the Cypher engine benchmark\n"
 	@printf "  make benchmark-cypher-columnar   Compare composable row and columnar reads\n"
-	@printf "  make benchmark-tabular-json      Compare json vs orjson tabular serialization\n"
+	@printf "  make benchmark-tabular-json      Compare json vs meteorjson tabular serialization\n"
 	@printf "  make benchmark-ana-sessions      Measure ANA session latency and memory\n"
 	@printf "  make test-interface-comparison   Compare public graph interfaces and save results\n"
 	@printf "  make version                     Show the checkout version\n"

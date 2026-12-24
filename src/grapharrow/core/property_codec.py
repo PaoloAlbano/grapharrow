@@ -6,7 +6,7 @@ import json
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 
 from grapharrow.core.temporal import Duration, Instant, TemporalResult
 
@@ -81,7 +81,7 @@ def loads_property_map(payload: str) -> Any:
 
 
 def _has_ambiguous_float(values: Iterable[Any]) -> bool:
-    # orjson can promote integers outside its native range to float.
+    # meteorjson can promote integers outside its native range to float.
     for value in values:
         if type(value) is float and abs(value) >= 2**63:
             return True

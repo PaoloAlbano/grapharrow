@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+import meteorjson as orjson
 import numpy as np
-import orjson
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.compute as pc  # type: ignore[import-untyped]
 
@@ -148,7 +148,7 @@ def sort_window_indices(
 
 
 def _json_dumps(value: object) -> str:
-    """Serialize join payloads with orjson while preserving Arrow string columns."""
+    """Serialize join payloads with meteorjson while preserving Arrow string columns."""
     return orjson.dumps(value).decode("utf-8")
 
 

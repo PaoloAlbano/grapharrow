@@ -15,7 +15,7 @@ from pathlib import Path
 from threading import Barrier, Event
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 import pytest
 from fastapi.testclient import TestClient
 from starlette.types import Message, Receive, Scope, Send

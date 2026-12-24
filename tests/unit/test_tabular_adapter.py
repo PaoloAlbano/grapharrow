@@ -28,6 +28,22 @@ def test_tabular_adapter_supports_select_sort_and_join() -> None:
     assert joined["node_id"].to_pylist() == [2, 1]
 
 
+def test_nested_join_preserves_existing_json_encoding() -> None:
+    left = pa.table(
+        {
+            "id": [1, 2],
+            "events": [[{"name": "caffè", "weight": 1.25}, {"name": "茶", "weight": None}], None],
+        }
+    )
+    right = pa.table({"id": [1, 2]})
+    joined = PyArrowTabularAdapter().inner_join(left, right, left_keys="id")
+
+    assert joined.sort_by("id")["events"].to_pylist() == [
+        '__grapharrow_join_json__:[{"name":"caffè","weight":1.25},{"name":"茶","weight":null}]',
+        None,
+    ]
+
+
 def test_tabular_adapter_returns_empty_table_for_empty_input() -> None:
     adapter = PyArrowTabularAdapter()
     schema = pa.schema([("node_id", pa.int64()), ("value", pa.string())])
