@@ -8,6 +8,7 @@ from collections.abc import Callable, Generator, Iterable
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from functools import partial
+from typing import Literal
 from urllib.parse import quote, unquote
 
 import pyarrow as pa  # type: ignore[import-untyped]
@@ -541,6 +542,25 @@ class DeltaGraphStore:
         return self._load_adjacency(files, predicates, endpoint="dst_id")
 
     def _load_adjacency(
+        self,
+        files: tuple[DatasetFile, ...],
+        predicates: tuple[ScanPredicate, ...],
+        *,
+        endpoint: str,
+    ) -> pa.Table:
+        if predicates:
+            return self._scan_adjacency(files, predicates, endpoint=endpoint)
+        # Delta adjacency references identify the snapshot and relationship type.
+        # Share the full scan even when its buffers exceed the retention budget.
+        direction: Literal["adjacency_by_source", "adjacency_by_dest"] = (
+            "adjacency_by_source" if endpoint == "src_id" else "adjacency_by_dest"
+        )
+        with self._snapshot_tables.borrow(
+            (direction, files), partial(self._scan_adjacency, files, (), endpoint=endpoint)
+        ) as table:
+            return table
+
+    def _scan_adjacency(
         self,
         files: tuple[DatasetFile, ...],
         predicates: tuple[ScanPredicate, ...],

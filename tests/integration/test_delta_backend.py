@@ -26,6 +26,7 @@ from grapharrow.config import GraphArrowSettings
 from grapharrow.core import DatabaseLayout
 from grapharrow.core.errors import QueryError, StorageError, WriteConflictError
 from grapharrow.domain import CatalogVersion, ConstraintDefinition, SnapshotId
+from grapharrow.domain.scan import ScanPredicate
 from grapharrow.domain.snapshot import IdempotencyReceipt
 from grapharrow.interfaces.cli import main
 from grapharrow.interfaces.embedded import Database
@@ -209,6 +210,59 @@ def test_delta_default_checkpoint_interval_applies_at_creation(
     assert inventory.delta_version == 7
     assert inventory.latest_checkpoint_version == expected_checkpoint
     assert inventory.commits_since_checkpoint == (0 if expected_checkpoint is not None else 8)
+
+
+@pytest.mark.parametrize("delta_database", ["local"], indirect=True)
+def test_delta_full_adjacency_scans_are_shared_per_snapshot_type_and_direction(
+    delta_database: tuple[str | Path, GraphArrowSettings], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from grapharrow.storage.delta_graph import DeltaGraphStore
+
+    path, settings = delta_database
+    app = build_application(path, settings=settings)
+    graph = app.use_cases.graph
+    app.use_cases.cypher.execute(
+        "CREATE (a:Probe)-[:LINK]->(b:Probe), (b)-[:LINK]->(a), (a)-[:OTHER]->(b)"
+    )
+    store = app.repositories.graph
+    assert isinstance(store, DeltaGraphStore)
+    read = store._read_partition
+    scans = []
+
+    def observe(version, kind, *args, **kwargs):
+        if kind == "edges":
+            scans.append(version)
+        return read(version, kind, *args, **kwargs)
+
+    monkeypatch.setattr(store, "_read_partition", observe)
+    with graph.borrow_snapshot() as old:
+
+        def load():
+            return graph.load_adjacency_by_source_table(snapshot=old, rel_type="LINK")
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            results = list(workers.map(lambda _: load(), range(4)))
+        assert all(result.equals(results[0]) for result in results)
+        assert scans == [old.snapshot_id]
+        assert load()["dst_id"].to_pylist() == [2, 1]
+        incoming = graph.load_adjacency_by_dest_table(snapshot=old, rel_type="LINK")
+        assert incoming["dst_id"].to_pylist() == [1, 2]
+        assert graph.load_adjacency_by_source_table(snapshot=old, rel_type="OTHER").num_rows == 1
+        filtered = graph.load_adjacency_by_source_table(
+            snapshot=old, rel_type="LINK", predicates=(ScanPredicate("src_id", "=", 1),)
+        )
+        assert filtered["dst_id"].to_pylist() == [2]
+        assert load().num_rows == 2
+        assert scans == [old.snapshot_id] * 4
+
+        writer = build_application(path, settings=settings).use_cases.graph
+        with writer.append_edges(((1, 2, "LINK", {}),), base=old) as edges:
+            assert edges is not None
+        new = graph.capture_snapshot()
+        assert new.parent_snapshot_id == old.snapshot_id
+        assert graph.load_adjacency_by_source_table(snapshot=new, rel_type="LINK").num_rows == 3
+        assert load().num_rows == 2
+        assert scans == [old.snapshot_id] * 4 + [new.snapshot_id]
 
 
 @pytest.mark.parametrize("delta_database", ["local"], indirect=True)
