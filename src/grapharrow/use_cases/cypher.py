@@ -7866,8 +7866,12 @@ def _match_distinct_endpoint_range_table(
     select_adjacency: Callable[[list[int]], pa.Table | None] | None = None,
 ) -> pa.Table:
     """Return distinct endpoint projections for bounded variable-length traversals."""
+    from grapharrow.use_cases.cypher_traversal_aggregate import _direct_node_property
+    from grapharrow.use_cases.cypher_traversal_projection import DeferredNodeProperties
+
     assert return_item.field is not None
     step = pattern.steps[0]
+    value_column = _binding_column_name(return_item.variable, return_item.field)
     start_table = _apply_node_pattern_filter(
         _node_binding_table(
             nodes,
@@ -7882,24 +7886,38 @@ def _match_distinct_endpoint_range_table(
         pattern.start,
     )
     if start_table.num_rows == 0:
-        return pa.table({_binding_column_name(return_item.variable, return_item.field): []})
+        return pa.table({value_column: []})
 
-    end_table = _apply_node_pattern_filter(
-        _node_binding_table(
-            nodes,
-            step.node.variable,
-            requested_fields={
-                _NODE_ID_FIELD,
-                return_item.field,
-                *step.node.properties.keys(),
-            },
-            pattern=step.node,
-            node_property_loader=node_property_loader,
-        ),
-        step.node,
+    terminal = step.node
+    identity = _binding_column_name(terminal.variable, _NODE_ID_FIELD)
+    defer_value = (
+        _direct_node_property(return_item.field) and return_item.field not in terminal.properties
     )
-    if end_table.num_rows == 0:
-        return _project_return_items_table(end_table, (return_item,))
+    end_table = None
+    if defer_value and not terminal.properties:
+        # Label membership can be checked directly on the canonical node table.
+        end_ids = nodes["node_id"]
+        if terminal.labels:
+            end_ids = end_ids.filter(
+                _canonical_labels_contains_all_mask(nodes["labels"], terminal.labels)
+            )
+    else:
+        fields = {_NODE_ID_FIELD, *terminal.properties}
+        if not defer_value:
+            fields.add(return_item.field)
+        end_table = _apply_node_pattern_filter(
+            _node_binding_table(
+                nodes,
+                terminal.variable,
+                requested_fields=fields,
+                pattern=terminal,
+                node_property_loader=node_property_loader,
+            ),
+            terminal,
+        )
+        end_ids = end_table[identity]
+    if not len(end_ids):
+        return pa.table({value_column: []})
 
     start_ids = [
         int(value)
@@ -7923,10 +7941,9 @@ def _match_distinct_endpoint_range_table(
             adjacency_by_source_loader=adjacency_by_source_loader,
         )
     if edge_table.num_rows == 0:
-        return _project_return_items_table(end_table.slice(0, 0), (return_item,))
+        return pa.table({value_column: []})
 
-    end_value_by_id = _endpoint_value_map_from_table(end_table, return_item=return_item)
-    allowed_end_ids = set(end_value_by_id)
+    allowed_end_ids = set(end_ids.to_pylist())
 
     if step.min_hops == 1:
         with reserve_memory(64 * edge_table.num_rows, "reachable endpoint adjacency"):
@@ -7960,11 +7977,20 @@ def _match_distinct_endpoint_range_table(
             )
 
     if not matched_endpoint_ids:
-        return _project_return_items_table(end_table.slice(0, 0), (return_item,))
+        return pa.table({value_column: []})
 
-    values = [end_value_by_id[node_id] for node_id in sorted(matched_endpoint_ids)]
-    projected = pa.table({_binding_column_name(return_item.variable, return_item.field): values})
-    return _apply_distinct_to_table(projected)
+    ids = pa.array(sorted(matched_endpoint_ids), type=pa.int64())
+    if defer_value:
+        projection = DeferredNodeProperties(terminal.variable, {return_item.field})
+        projection.prepare(terminal, projection.fields, node_property_loader)
+        selected = projection.restore(
+            pa.table({identity: ids}), nodes, terminal, node_property_loader
+        )
+    else:
+        assert end_table is not None
+        selected = end_table.take(pc.index_in(ids, value_set=end_ids))
+    values = selected[value_column] if value_column in selected.column_names else pa.nulls(len(ids))
+    return _apply_distinct_to_table(pa.table({value_column: values}))
 
 
 def _distinct_reachable_endpoint_ids(
@@ -8177,21 +8203,6 @@ def _adjacency_targets_from_edge_table(
     for source_id, target_id in zip(source_ids, target_ids, strict=True):
         adjacency_lists.setdefault(int(source_id), []).append(int(target_id))
     return {source_id: tuple(targets) for source_id, targets in adjacency_lists.items()}
-
-
-def _endpoint_value_map_from_table(
-    table: pa.Table,
-    *,
-    return_item: ReturnItem,
-) -> dict[int, Any]:
-    """Map endpoint node ids to the scalar value returned by the optimized endpoint path."""
-    assert return_item.field is not None
-    node_ids = table[_binding_column_name(return_item.variable, _NODE_ID_FIELD)].combine_chunks()
-    values = table[_binding_column_name(return_item.variable, return_item.field)].combine_chunks()
-    return {
-        int(node_id): value
-        for node_id, value in zip(node_ids.to_pylist(), values.to_pylist(), strict=True)
-    }
 
 
 def _empty_endpoint_range_projection_table(

@@ -9,6 +9,7 @@ import pytest
 from grapharrow.app import build_application
 from grapharrow.config import GraphArrowSettings
 from grapharrow.use_cases import cypher
+from grapharrow.use_cases.cypher_traversal_projection import DeferredNodeProperties
 
 pytestmark = pytest.mark.integration
 
@@ -187,6 +188,77 @@ def test_full_scan_builds_only_reachable_transitions_with_parallel_capacity(
     ).rows
     assert sorted(row["b.serial"] for row in rows) == expected
     assert expanded == set(range(1, 11))
+
+
+@pytest.mark.parametrize("backend", ["native", "delta"])
+@pytest.mark.parametrize("pushdown", [True, False])
+def test_distinct_terminal_projection_reads_only_matching_endpoints(
+    tmp_path: Path,
+    backend: Literal["native", "delta"],
+    pushdown: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if backend == "delta":
+        pytest.importorskip("deltalake")
+    app = build_application(
+        tmp_path / "db",
+        settings=GraphArrowSettings(
+            storage_backend=backend, parquet_filter_pushdown_enabled=pushdown
+        ),
+    )
+    graph = app.use_cases.graph
+    graph.create_nodes_bulk(
+        table=pa.table(
+            {
+                "serial": list(range(1, 7)),
+                "score": [0, 0, 42, 42, None, 99],
+                "active": [True, True, True, True, True, False],
+            }
+        ),
+        default_labels=("Probe",),
+    )
+    graph.create_nodes_bulk(
+        table=pa.table({"serial": [7], "score": [100], "active": [True]}),
+        default_labels=("Other",),
+    )
+    graph.create_edges_bulk(
+        table=pa.table(
+            {
+                "src_id": [1, 2, 2, 2, 2, 2],
+                "dst_id": [2, 3, 4, 5, 6, 7],
+                "rel_type": ["LINK"] * 6,
+            }
+        )
+    )
+    restored = []
+    restore = DeferredNodeProperties.restore
+
+    def observe(projection, window, *args):
+        assert projection.selected_scan is not None
+        restored.append(window["b.__id"].to_pylist())
+        return restore(projection, window, *args)
+
+    monkeypatch.setattr(DeferredNodeProperties, "restore", observe)
+    query = (
+        "MATCH (:Probe {serial:1})-[:LINK*2]->(b:Probe {active:true}) "
+        "RETURN DISTINCT b.score AS score"
+    )
+    result = app.use_cases.cypher.execute(query + " ORDER BY score")
+    assert result.rows == ({"score": 42}, {"score": None})
+    assert restored == [[3, 4, 5]]
+    assert app.use_cases.cypher.execute(query.replace("*2", "*3")).rows == ()
+    assert restored == [[3, 4, 5]]
+    unfiltered = query.replace(" {active:true}", "") + " ORDER BY score"
+    assert app.use_cases.cypher.execute(unfiltered).rows == (
+        {"score": 42},
+        {"score": 99},
+        {"score": None},
+    )
+    assert restored == [[3, 4, 5], [3, 4, 5, 6]]
+    assert app.use_cases.cypher.execute(query.replace("b.score", "b.active")).rows == (
+        {"score": True},
+    )
+    assert restored == [[3, 4, 5], [3, 4, 5, 6]]
 
 
 @pytest.mark.parametrize(
