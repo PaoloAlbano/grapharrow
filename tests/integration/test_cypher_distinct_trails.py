@@ -144,6 +144,51 @@ def test_cyclic_terminal_requires_ten_distinct_relationships(
     assert app.use_cases.cypher.execute(query, {"hub": 6}).rows == ({"b.serial": 6},)
 
 
+@pytest.mark.parametrize("backend", ["native", "delta"])
+@pytest.mark.parametrize(("loops", "expected"), [(1, [10, 11]), (2, [9, 10, 11])])
+def test_full_scan_builds_only_reachable_transitions_with_parallel_capacity(
+    tmp_path: Path,
+    backend: Literal["native", "delta"],
+    loops: int,
+    expected: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if backend == "delta":
+        pytest.importorskip("deltalake")
+    app = build_application(tmp_path / "db", settings=GraphArrowSettings(storage_backend=backend))
+    graph = app.use_cases.graph
+    graph.create_nodes_bulk(
+        table=pa.table({"serial": list(range(1, 15))}), default_labels=("Probe",)
+    )
+    edges = [(1, 1)] * loops + [(node, node + 1) for node in range(1, 12)]
+    edges.extend([(13, 14), (14, 13)])
+    graph.create_edges_bulk(
+        table=pa.table(
+            {
+                "src_id": [source for source, _ in edges],
+                "dst_id": [target for _, target in edges],
+                "rel_type": ["LINK"] * len(edges),
+            }
+        )
+    )
+    monkeypatch.setattr(graph, "prepare_traversal_adjacency", lambda *args, **kwargs: None)
+    groups = cypher._transitions_from_groups
+    expanded: set[int] = set()
+
+    def observe(table, source, target, count, **kwargs):
+        sources = set(table[source].to_pylist())
+        assert sources.isdisjoint(expanded)
+        expanded.update(sources)
+        return groups(table, source, target, count, **kwargs)
+
+    monkeypatch.setattr(cypher, "_transitions_from_groups", observe)
+    rows = app.use_cases.cypher.execute(
+        "MATCH (:Probe {serial:1})-[:LINK*10]->(b) RETURN DISTINCT b.serial"
+    ).rows
+    assert sorted(row["b.serial"] for row in rows) == expected
+    assert expanded == set(range(1, 11))
+
+
 @pytest.mark.parametrize(
     ("backend", "background"), [("native", 0), ("delta", 0), ("delta", 33_000)]
 )

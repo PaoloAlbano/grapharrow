@@ -7937,7 +7937,9 @@ def _match_distinct_endpoint_range_table(
                 max_hops=step.max_hops,
             )
     else:
-        adjacency = _endpoint_transitions_from_edge_table(edge_table, edge_prefix=edge_prefix)
+        adjacency = _endpoint_transitions_from_edge_table(
+            edge_table, edge_prefix=edge_prefix, start_ids=start_ids, max_hops=step.max_hops
+        )
         candidates, acyclic = _bounded_endpoint_candidates(
             start_ids=start_ids,
             adjacency=adjacency,
@@ -8105,23 +8107,50 @@ def _endpoint_transitions_from_edge_table(
     edge_table: pa.Table,
     *,
     edge_prefix: str,
+    start_ids: list[int],
+    max_hops: int,
 ) -> EndpointTransitions:
-    """Assign one transition and its edge capacity to each directed endpoint pair."""
+    """Build transitions only for sources reached before the hop bound."""
     source, target = f"{edge_prefix}.source", f"{edge_prefix}.target"
     edge_id = f"{edge_prefix}.{_ENTITY_ID_FIELD}"
-    with reserve_memory(96 * edge_table.num_rows, "distinct traversal adjacency"):
-        groups = (
-            edge_table.select([source, target, edge_id])
-            .group_by([source, target])
-            .aggregate([(edge_id, "count")])
-        )
-        return _transitions_from_groups(groups, source, target, f"{edge_id}_count")
+    topology = edge_table.select([source, target, edge_id])
+    adjacency: EndpointTransitions = {}
+    expanded: set[int] = set()
+    frontier = set(start_ids)
+    next_transition = 0
+    # Discover sources by minimum depth. The endpoint search still considers
+    # different walk lengths and enforces relationship capacities using this map.
+    for depth in range(max_hops):
+        if not frontier:
+            break
+        with reserve_memory(topology.num_rows + 64 * len(frontier), "distinct traversal filter"):
+            mask = pc.is_in(topology[source], value_set=pa.array(list(frontier), type=pa.int64()))
+            matched_rows = pc.sum(mask).as_py()
+            if not matched_rows:
+                break
+            with reserve_memory(256 * matched_rows, "distinct traversal adjacency"):
+                groups = (
+                    topology.filter(mask).group_by([source, target]).aggregate([(edge_id, "count")])
+                )
+                transitions = _transitions_from_groups(
+                    groups, source, target, f"{edge_id}_count", first_transition=next_transition
+                )
+                adjacency.update(transitions)
+                next_transition += groups.num_rows
+                if depth + 1 < max_hops:
+                    expanded.update(frontier)
+                    frontier = {
+                        target_id
+                        for outgoing in transitions.values()
+                        for _, target_id, _ in outgoing
+                        if target_id not in expanded
+                    }
+    return adjacency
 
 
 def _transitions_from_groups(
-    groups: pa.Table, source: str, target: str, count: str
+    groups: pa.Table, source: str, target: str, count: str, *, first_transition: int
 ) -> EndpointTransitions:
-
     adjacency_lists: dict[int, list[tuple[int, int, int]]] = {}
     for transition, (source_id, target_id, capacity) in enumerate(
         zip(
@@ -8129,7 +8158,8 @@ def _transitions_from_groups(
             groups[target].to_pylist(),
             groups[count].to_pylist(),
             strict=True,
-        )
+        ),
+        start=first_transition,
     ):
         adjacency_lists.setdefault(source_id, []).append((transition, target_id, capacity))
     return {source_id: tuple(targets) for source_id, targets in adjacency_lists.items()}
