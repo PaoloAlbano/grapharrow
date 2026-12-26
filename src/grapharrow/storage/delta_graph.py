@@ -648,7 +648,7 @@ class DeltaGraphStore:
         return {_name(file): (file,) for file in files}
 
     def load_node_property_projection(
-        self, files: tuple[DatasetFile, ...], *, label: str
+        self, files: tuple[DatasetFile, ...], *, label: str, columns: list[str] | None = None
     ) -> pa.Table:
         selected = self.node_property_files(files, label=label)
         if not selected:
@@ -672,23 +672,31 @@ class DeltaGraphStore:
                 )
                 try:
                     with ExitStack() as leases:
-                        ranges = [
-                            leases.enter_context(
-                                self._snapshot_tables.borrow(
-                                    (
-                                        "node_range_properties",
-                                        _label_projection_files(files, label),
-                                    ),
-                                    partial(
-                                        self._load_node_property_range,
-                                        ref,
-                                        partition,
-                                        cached_ranges.get(partition),
-                                    ),
-                                )
+                        ranges = []
+                        for partition, files in partitions.items():
+                            key = _label_projection_files(files, label)
+                            load = partial(
+                                self._load_node_property_range,
+                                ref,
+                                partition,
+                                cached_ranges.get(partition),
                             )
-                            for partition, files in partitions.items()
-                        ]
+                            if columns is not None:
+                                cached = self._snapshot_tables.project_cached(
+                                    ("node_range_properties", key)
+                                )
+                                if cached is not None:
+                                    ranges.append(cached)
+                                    continue
+                                lease = self._snapshot_tables.borrow(
+                                    ("node_property_columns", key, tuple(columns)),
+                                    partial(load, columns=columns),
+                                )
+                            else:
+                                lease = self._snapshot_tables.borrow(
+                                    ("node_range_properties", key), load
+                                )
+                            ranges.append(leases.enter_context(lease))
                         combined = _combine_node_property_ranges(ranges)
                         if combined is not None:
                             return combined
@@ -701,17 +709,22 @@ class DeltaGraphStore:
             if canonical is None
             else _select_node_label(canonical, label)
         )
-        return _project_node_properties(nodes)
+        return _project_node_properties(nodes, columns)
 
     def _load_node_property_range(
-        self, ref: DatasetFile, partition: str, canonical: pa.Table | None
+        self,
+        ref: DatasetFile,
+        partition: str,
+        canonical: pa.Table | None,
+        *,
+        columns: list[str] | None = None,
     ) -> pa.Table:
         nodes = (
             self._nodes_for_label(ref, NODE_SCHEMA.names, partition)
             if canonical is None
             else _select_node_label(canonical, _name(ref))
         )
-        return _project_node_properties(nodes)
+        return _project_node_properties(nodes, columns)
 
     def load_node_property_table(
         self,
@@ -724,8 +737,18 @@ class DeltaGraphStore:
         selected = self.node_property_files(files, label=label)
         if not selected:
             return pa.table({})
+        key = self.node_cache_files(selected)
+        if columns is not None and not predicates:
+            full = self._snapshot_tables.project_cached(("node_properties", key))
+            if full is not None:
+                return self._select(full, columns, predicates)
+            with self._snapshot_tables.borrow(
+                ("node_property_columns", key, tuple(columns)),
+                partial(self.load_node_property_projection, selected, label=label, columns=columns),
+            ) as table:
+                return self._select(table, columns, predicates)
         with self._snapshot_tables.borrow(
-            ("node_properties", self.node_cache_files(selected)),
+            ("node_properties", key),
             partial(self.load_node_property_projection, selected, label=label),
         ) as table:
             return self._select(table, columns, predicates)
@@ -775,36 +798,64 @@ class DeltaGraphStore:
                 partial(self._edge_rows, selected[0], ADJACENCY_BY_SOURCE_SCHEMA),
             ) as table:
                 return self._select(table, columns, predicates)
+        # ID-keyed lookups do not need a full relationship projection. Reuse
+        # one if available, otherwise build just the requested property fields.
+        if columns is not None and not predicates and not set(endpoints).issubset(columns):
+            full = self._snapshot_tables.project_cached(("edge_properties", selected))
+            if full is not None:
+                return self._select(full, columns, predicates)
+            with self._snapshot_tables.borrow(
+                ("edge_property_columns", selected, tuple(columns)),
+                partial(self._load_edge_property_projection, selected[0], columns),
+            ) as table:
+                return self._select(table, columns, predicates)
         with self._snapshot_tables.borrow(
             ("edge_properties", selected),
             partial(self._load_edge_property_projection, selected[0]),
         ) as table:
             return self._select(table, columns, predicates)
 
-    def _load_edge_property_projection(self, file: DatasetFile) -> pa.Table:
+    def _load_edge_property_projection(
+        self, file: DatasetFile, columns: list[str] | None = None
+    ) -> pa.Table:
         snapshot_id, rel_type = _snapshot_id(file), _name(file)
         ranges = self._edge_ranges(snapshot_id)
         if ranges:
+            keys = [_edge_projection_files(item.files, rel_type) for item in ranges]
+            # Keep a previously materialized full projection reusable by Cypher
+            # after an append. Only the changed ranges need to be rebuilt.
+            if columns is not None and any(
+                self._snapshot_tables.project_cached(("edge_range_properties", key)) is not None
+                for key in keys
+            ):
+                columns = None
             with ExitStack() as leases:
                 tables = [
-                    leases.enter_context(self._borrow_range_projection(snapshot_id, item, rel_type))
-                    for item in ranges
+                    leases.enter_context(
+                        self._borrow_range_projection(snapshot_id, item, rel_type, key, columns)
+                    )
+                    for item, key in zip(ranges, keys, strict=True)
                 ]
                 return _merge_edge_projections([table for table in tables if table.num_rows])
-        return _edge_projection(self._edge_rows(file, EDGE_SCHEMA))
+        return _edge_projection(self._edge_rows(file, EDGE_SCHEMA), columns)
 
     def _borrow_range_projection(
-        self, snapshot_id: SnapshotId, item: DeltaEdgeRange, rel_type: str
+        self,
+        snapshot_id: SnapshotId,
+        item: DeltaEdgeRange,
+        rel_type: str,
+        files: tuple[DatasetFile, ...],
+        columns: list[str] | None = None,
     ) -> AbstractContextManager[pa.Table]:
-        suffix = quote(rel_type, safe="")
-        files = tuple(
-            DatasetFile(f"{file.path}#{suffix}", file.row_count, file.kind) for file in item.files
-        )
-
         def load() -> pa.Table:
             with self._borrow_edge_range(snapshot_id, item) as edges:
-                return _edge_projection(edges.filter(pc.equal(edges["rel_type"], rel_type)))
+                rows = edges.filter(pc.equal(edges["rel_type"], rel_type))
+                return _edge_projection(rows, columns)
 
+        if columns is not None:
+            return self._snapshot_tables.borrow(
+                ("edge_property_columns", files, tuple(columns)), load
+            )
         return self._snapshot_tables.borrow(("edge_range_properties", files), load)
 
     def _select(
@@ -831,6 +882,13 @@ class DeltaGraphStore:
 
     node_records_from_table = staticmethod(node_records_from_table)
     edge_records_from_table = staticmethod(edge_records_from_table)
+
+
+def _edge_projection_files(
+    files: tuple[DatasetFile, ...], rel_type: str
+) -> tuple[DatasetFile, ...]:
+    suffix = quote(rel_type, safe="")
+    return tuple(DatasetFile(f"{file.path}#{suffix}", file.row_count, file.kind) for file in files)
 
 
 def _label_projection_files(files: tuple[DatasetFile, ...], label: str) -> tuple[DatasetFile, ...]:
@@ -877,12 +935,14 @@ def _select_node_label(nodes: pa.Table, label: str) -> pa.Table:
     return nodes.take(positions).sort_by([("node_id", "ascending")])
 
 
-def _project_node_properties(nodes: pa.Table) -> pa.Table:
+def _project_node_properties(nodes: pa.Table, columns: list[str] | None = None) -> pa.Table:
     properties = [
         property_codec.loads_property_map(payload)
         for payload in nodes["properties_json"].to_pylist()
     ]
-    return _node_property_columns(nodes["node_id"], properties)
+    return _node_property_columns(
+        nodes["node_id"], properties, requested=set(columns) if columns is not None else None
+    )
 
 
 def _combine_node_property_ranges(ranges: list[pa.Table]) -> pa.Table | None:
@@ -919,9 +979,12 @@ def _combine_node_property_ranges(ranges: list[pa.Table]) -> pa.Table | None:
     )
 
 
-def _edge_projection(table: pa.Table) -> pa.Table:
+def _edge_projection(table: pa.Table, columns: list[str] | None = None) -> pa.Table:
     records = edge_records_from_table(table)
-    return _edge_property_table(records, _edge_property_schema(records))
+    schema = _edge_property_schema(
+        records, properties=set(columns) if columns is not None else None
+    )
+    return _edge_property_table(records, schema)
 
 
 def _merge_edge_projections(tables: list[pa.Table]) -> pa.Table:

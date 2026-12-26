@@ -53,10 +53,11 @@ class SchemaTools:
         binding = contexts.get(str(item.get("var")))
         if binding is None or not item.get("property"):
             raise ValueError(f"{context}: filter requires a known variable and property")
-        spec = self._properties(binding)
         prop = item["property"]
         op = str(item.get("op", "eq"))
-        if op in {"eq", "neq"} and any(kind.startswith("List<") for kind in spec.get(prop, [])):
+        if op in {"eq", "neq"} and any(
+            kind.startswith("List<") for kind in self._properties(binding).get(prop, [])
+        ):
             if not isinstance(item.get("value"), list):
                 op = "in" if op == "eq" else "not_in"
         _validate_membership_operand(op, item.get("value"))

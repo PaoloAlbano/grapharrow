@@ -177,23 +177,7 @@ def validate_filter(flt: dict[str, Any]) -> None:
     _validate_membership_operand(op, flt.get("value"))
 
 
-@overload
-def initial_rows(
-    backend: Any, args: dict[str, Any], filters: None = None
-) -> tuple[list[dict[str, Any]], str]: ...
-
-
-@overload
-def initial_rows(
-    backend: Any, args: dict[str, Any], filters: list[dict[str, Any]]
-) -> tuple[Iterable[dict[str, Any]], str]: ...
-
-
-def initial_rows(
-    backend: Any,
-    args: dict[str, Any],
-    filters: list[dict[str, Any]] | None = None,
-) -> tuple[Iterable[dict[str, Any]], str]:
+def _seed_ids(backend: Any, args: dict[str, Any]) -> tuple[list[int], str]:
     label = str(args["start_label"])
     variable = str(args.get("start_as") or label.lower())
     nodes = backend._label_ids.get(label, [])
@@ -212,6 +196,28 @@ def initial_rows(
                 continue
             allowed.add(source_node_id(row[variable], backend._owner))
         nodes = [node for node in nodes if node in allowed]
+    return nodes, variable
+
+
+@overload
+def initial_rows(
+    backend: Any, args: dict[str, Any], filters: None = None
+) -> tuple[list[dict[str, Any]], str]: ...
+
+
+@overload
+def initial_rows(
+    backend: Any, args: dict[str, Any], filters: list[dict[str, Any]]
+) -> tuple[Iterable[dict[str, Any]], str]: ...
+
+
+def initial_rows(
+    backend: Any,
+    args: dict[str, Any],
+    filters: list[dict[str, Any]] | None = None,
+) -> tuple[Iterable[dict[str, Any]], str]:
+    label = str(args["start_label"])
+    nodes, variable = _seed_ids(backend, args)
     if filters:
 
         def selected_rows() -> Iterator[dict[str, Any]]:
@@ -248,6 +254,17 @@ def extend_rows(
     return list(expanded), target
 
 
+def _validate_hop(backend: Any, source: str, hop: dict[str, Any], index: int) -> None:
+    if hop.get("direction", "out") not in {"in", "out"}:
+        raise ValueError("Pattern direction must be 'out' or 'in'")
+    rel_type = str(hop["relationship_type"])
+    if rel_type not in backend._relationship_types:
+        raise ValueError(f"Unknown relationship_type {rel_type!r}")
+    target = str(hop.get("as") or str(hop["target_label"]).lower())
+    if str(hop.get("rel_as") or f"r{index}") in {source, target}:
+        raise ValueError("Relationship and node variables must be distinct")
+
+
 def iter_extend_rows(
     backend: Any,
     rows: Iterable[dict[str, Any]],
@@ -268,12 +285,7 @@ def iter_extend_rows(
     target = str(hop.get("as") or target_label.lower())
     rel_var = str(hop.get("rel_as") or f"r{index}")
     direction = str(hop.get("direction", "out"))
-    if direction not in {"in", "out"}:
-        raise ValueError("Pattern direction must be 'out' or 'in'")
-    if rel_type not in backend._relationship_types:
-        raise ValueError(f"Unknown relationship_type {rel_type!r}")
-    if rel_var in {source, target}:
-        raise ValueError("Relationship and node variables must be distinct")
+    _validate_hop(backend, source, hop, index)
     topology = (
         backend._traversal_scan(rel_type)
         if selective_edge_properties and backend._edge_topology_only
@@ -393,6 +405,132 @@ def matches(row: dict[str, Any], flt: dict[str, Any]) -> bool:
     return bool(_predicate(actual, op, expected))
 
 
+def _binding_properties(
+    backend: Any, label: str, fields: set[str], *, edge: bool = False
+) -> dict[int, dict[str, Any]]:
+    """Read only the requested fields, falling back to canonical values for unsafe projections."""
+    if not fields:
+        return {}
+    graph = backend._application.use_cases.graph
+    snapshot = backend._state.snapshot
+    key = "edge_id" if edge else "node_id"
+    reserved = {"edge_id", "src_id", "dst_id"} if edge else {"node_id"}
+    columns = [key, *sorted(fields)]
+    if not fields & reserved:
+        try:
+            table = (
+                graph.load_edge_property_table(snapshot=snapshot, rel_type=label, columns=columns)
+                if edge
+                else graph.load_node_property_table(snapshot=snapshot, label=label, columns=columns)
+            )
+        except (KeyError, pa.ArrowInvalid):
+            # An unknown property is valid in a pattern and evaluates to null.
+            table = None
+        if table is not None and all(name in table.column_names for name in columns):
+            encodings = {
+                name: (table.schema.field(name).metadata or {}).get(b"grapharrow.encoding")
+                for name in columns
+            }
+            if not encodings[key] and all(
+                encodings[name] in ({None, b"json"} if edge else {b"native", b"json"})
+                for name in fields
+            ):
+                encoded = [name for name in fields if encodings[name] == b"json"]
+                projected = {}
+                for row in table.to_pylist():
+                    identifier = row.pop(key)
+                    for name in encoded:
+                        if row[name] is not None:
+                            row[name] = property_codec.loads(row[name], public=True)
+                    projected[identifier] = row
+                return projected
+
+    # Reserved names, lossy numeric projections and older layouts require the original map.
+    if edge:
+        canonical = backend._traversal_scan(label, properties=True)
+        edges = canonical.edges
+        if canonical.relationship_mask is not None:
+            edges = edges.filter(canonical.relationship_mask)
+        rows = edges.select(["edge_id", "properties_json"])
+    else:
+        rows = backend._nodes(label).select(["node_id", "properties_json"])
+    return {
+        row[key]: property_codec.loads(row["properties_json"], public=True)
+        for row in rows.to_pylist()
+    }
+
+
+def _relationship_rows(
+    backend: Any, args: dict[str, Any], filters: list[dict[str, Any]]
+) -> Iterator[dict[str, Any]]:
+    """Bind a single hop by ID, preserving seed order and parallel relationships."""
+    nodes, source = _seed_ids(backend, args)
+    hop = args["hops"][0]
+    target, rel = hop["as"], hop["rel_as"]
+    rel_type = hop["relationship_type"]
+    target_label = hop["target_label"]
+    labels = backend._label_ids.get(target_label, ())
+    if not nodes or not labels:
+        return
+    targets = labels if isinstance(labels, range) else set(labels)
+    source_column, target_column = (
+        ("src_id", "dst_id") if hop["direction"] == "out" else ("dst_id", "src_id")
+    )
+    fields: dict[str, set[str]] = defaultdict(set)
+    required = {item["var"] for item in args.get("metrics") or []}
+    for items in (
+        filters,
+        *(args.get(key) or [] for key in ("select", "group_by", "metrics", "order_by")),
+    ):
+        for item in items:
+            if (
+                "var" in item
+                and item.get("property")
+                and item.get("op") not in {"count", "count_distinct"}
+            ):
+                fields[item["var"]].add(item["property"])
+    required.update(fields)
+    if not any(args.get(k) for k in ("select", "group_by", "metrics")):
+        required.update((source, target))
+    properties = {
+        source: _binding_properties(backend, args["start_label"], fields[source]),
+        target: _binding_properties(backend, target_label, fields[target]),
+        rel: _binding_properties(backend, rel_type, fields[rel], edge=True),
+    }
+
+    def bind_node(var: str, identifier: int) -> EntityPayload:
+        entity = EntityPayload(properties=properties[var].get(identifier, {}))
+        entity.reference = EntityReference(backend._owner, str(identifier))
+        return entity
+
+    seed_filters = [flt for flt in filters if flt["var"] == source]
+    remaining = [flt for flt in filters if flt["var"] != source]
+    scan = backend._traversal_scan(rel_type)
+    for start in range(0, len(nodes), _EDGE_ROW_BATCH_SIZE):
+        batch = nodes[start : start + _EDGE_ROW_BATCH_SIZE]
+        candidates = backend._edges_for_sources(
+            rel_type, batch, (source_column,), max_batch_rows=4096, scan=scan
+        )
+        for identifier, selected in zip(batch, candidates, strict=True):
+            seed: dict[str, Any] = (
+                {source: bind_node(source, identifier)} if source in required else {}
+            )
+            if not all(matches(seed, flt) for flt in seed_filters):
+                continue
+            for edge in selected:
+                target_id = edge[target_column]
+                if target_id not in targets:
+                    continue
+                edge_id = edge["edge_id"]
+                row = seed.copy()
+                if target in required:
+                    row[target] = bind_node(target, target_id)
+                if rel in required:
+                    row[rel] = {"id": str(edge_id), "properties": properties[rel].get(edge_id, {})}
+                if all(matches(row, flt) for flt in remaining):
+                    yield row
+
+
 def prepare_pattern(
     backend: Any,
     args: dict[str, Any],
@@ -400,6 +538,7 @@ def prepare_pattern(
     require_hops: bool = False,
     limit_final_rows: bool = False,
     project_aggregate_bindings: bool = False,
+    single_relationship: bool = False,
     selective_edge_properties: bool = False,
 ) -> tuple[Iterable[dict[str, Any]], str, dict[str, Any], set[int] | None]:
     hops = list(args.get("hops") or [])
@@ -435,12 +574,27 @@ def prepare_pattern(
         if metric.get("op") not in {"count", "count_distinct", "sum", "avg", "min", "max"}:
             raise ValueError(f"Unsupported metric op: {metric.get('op')}")
     start = str(normalized.get("start_as") or str(normalized["start_label"]).lower())
+    if single_relationship:
+        hop = hops[0]
+        target = str(hop["as"])
+        _validate_hop(backend, start, hop, 0)
+        # Repeated variables and whole-binding metrics need the original bindings.
+        if start != target and all(
+            item["op"] in {"count", "count_distinct"} or item.get("property")
+            for item in normalized.get("metrics") or []
+        ):
+            return (
+                _relationship_rows(backend, normalized, normalized_filters),
+                target,
+                normalized,
+                None,
+            )
     initial, current = initial_rows(
         backend,
         normalized,
         [flt for flt in normalized_filters if str(flt["var"]) == start],
     )
-    rows: Iterable[dict[str, Any]] = initial
+    rows = initial
     matched_node_ids: set[int] | None = None
     pending = list(normalized_filters)
 
@@ -733,7 +887,12 @@ def finish_pattern(
     table = grouped or bool(selected) or relationship_variables is not None
     limit = _int_arg(args, "limit", 1, min_value=1) if args.get("limit") is not None else None
     ordered = bool(args.get("order_by"))
-    bounded_order = ordered and limit is not None and _can_bound_order(backend, args, grouped)
+    bounded_order = (
+        ordered
+        and limit is not None
+        and relationship_variables is None
+        and _can_bound_order(backend, args, grouped)
+    )
     complete_node_ids = node_ids if node_ids is not None else set()
     pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
     columns = [str(item.get("alias") or item["property"]) for item in selected]
@@ -791,6 +950,13 @@ def finish_pattern(
     elif limit is not None:
         pairs = pairs[:limit]
     output = [pair[1] for pair in pairs]
+    if relationship_variables and not grouped and not selected:
+        # Only returned endpoints need their full public payload, after sorting and limiting.
+        for result in output:
+            for field in ("source", "target"):
+                entity = result[field]
+                if "labels" not in entity:
+                    result[field] = backend._node(source_node_id(entity, backend._owner))
     metadata = None
     if not table:
         # Prefer the declared focus label, including for empty branches.
@@ -845,7 +1011,7 @@ def relationship_query(backend: Any, args: dict[str, Any]) -> dict[str, Any]:
             }
         ],
     }
-    rows, focus, normalized, _ = prepare_pattern(backend, normalized)
+    rows, focus, normalized, _ = prepare_pattern(backend, normalized, single_relationship=True)
     return finish_pattern(backend, rows, focus, normalized, relationship_variables=(source, target))
 
 

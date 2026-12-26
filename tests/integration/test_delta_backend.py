@@ -1654,10 +1654,10 @@ def test_delta_readers_reuse_projections_and_pin_ana_across_commits(
         discoveries += 1
         return discover(self, node_properties)
 
-    def observe_edge_projection(file: Any) -> Any:
+    def observe_edge_projection(file: Any, columns: list[str] | None = None) -> Any:
         nonlocal projections
         projections += 1
-        return build_edge_projection(file)
+        return build_edge_projection(file, columns)
 
     monkeypatch.setattr(GraphArrowAgentBackend, "_discover_schema", observe_discovery)
     monkeypatch.setattr(
@@ -2800,9 +2800,9 @@ def test_delta_reuses_unchanged_ranges_in_cypher_projections_and_ana_tables(
             reads.append((kind, "properties_json" in columns))
         return load_partition(snapshot_id, kind, columns, expression)
 
-    def observe_projection(table: Any) -> Any:
+    def observe_projection(table: Any, columns: list[str] | None = None) -> Any:
         projections.append(table["edge_id"].to_pylist())
-        return project_edges(table)
+        return project_edges(table, columns)
 
     def project(snapshot: Any) -> Any:
         return graph.load_edge_property_table(snapshot.edge_properties, rel_type="WROTE")

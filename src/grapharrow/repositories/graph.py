@@ -1006,11 +1006,14 @@ class GraphRepository:
             for dataset_file in files
             if _rel_type_from_edge_property_file(dataset_file) == rel_type
         )
-        return self._parquet.read_dataset_table(
-            [self._absolute_location(dataset_file.path) for dataset_file in selected_files],
-            columns=columns,
-            predicates=predicates,
-        )
+        paths = [self._absolute_location(file.path) for file in selected_files]
+        if columns is not None and not predicates and self._snapshot_tables is not None:
+            with self._snapshot_tables.borrow(
+                ("edge_property_columns", selected_files, tuple(columns)),
+                partial(self._parquet.read_dataset_table, paths, columns=columns),
+            ) as table:
+                return table
+        return self._parquet.read_dataset_table(paths, columns=columns, predicates=predicates)
 
     def load_nodes(self, files: tuple[DatasetFile, ...]) -> list[NodeRecord]:
         """Load node records referenced by ``files``."""
@@ -1913,7 +1916,10 @@ def _node_property_table(records: list[NodeRecord]) -> pa.Table:
 
 
 def _node_property_columns(
-    node_ids: pa.Array | pa.ChunkedArray, properties: list[dict[str, object]]
+    node_ids: pa.Array | pa.ChunkedArray,
+    properties: list[dict[str, object]],
+    *,
+    requested: set[str] | None = None,
 ) -> pa.Table:
     """Encode node properties without constructing node records or copying their IDs."""
     property_names = sorted({key for row in properties for key in row})
@@ -1928,7 +1934,7 @@ def _node_property_columns(
         )
     ]
     for property_name in property_names:
-        if property_name == "node_id":
+        if property_name == "node_id" or (requested is not None and property_name not in requested):
             continue
         values = [row.get(property_name) for row in properties]
         array = _property_column_array(values)
@@ -1946,11 +1952,15 @@ def _node_property_columns(
 _EDGE_ENDPOINT_FIELDS = ("edge_id", "src_id", "dst_id")
 
 
-def _edge_property_schema(records: list[EdgeRecord]) -> pa.Schema:
+def _edge_property_schema(
+    records: list[EdgeRecord], *, properties: set[str] | None = None
+) -> pa.Schema:
     """Choose one encoding per property over the entire relationship type."""
     observed: dict[str, set[type[object]]] = {}
     for record in records:
         for name, value in record.properties.items():
+            if properties is not None and name not in properties:
+                continue
             kinds = observed.setdefault(name, set())
             if value is not None:
                 kind = type(value)

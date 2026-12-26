@@ -41,7 +41,12 @@ _TableKey: TypeAlias = (
         tuple[DatasetFile, ...],
     ]
     | tuple[
-        Literal["node_property_columns", "node_property_range", "delta_adjacency"],
+        Literal[
+            "node_property_columns",
+            "node_property_range",
+            "delta_adjacency",
+            "edge_property_columns",
+        ],
         tuple[DatasetFile, ...],
         tuple[str, ...],
     ]
