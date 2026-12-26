@@ -82,6 +82,13 @@ budget. Tables that share Arrow buffers are charged once for those buffers.
 A new snapshot capture checks the latest log version before reusing a
 pinned read handle or a table. Cypher reuses typed projections of unchanged
 edge range files and ANA reuses their canonical Arrow tables across snapshots.
+For a full adjacency scan, Delta can reuse the leading unchanged edge ranges
+from a cached scan of the same relationship type and direction. After an
+append it reads from the first changed range onward, including the entire
+last range if the writer replaced it. This requires the earlier scan to fit
+in the shared table cache. Concurrent readers can still share an in-flight
+scan when it exceeds the cache budget.
+
 ANA also retains one recent schema and reuses relationship statistics for
 unchanged edge ranges within its schema cache budget. Unchanged node files
 can share node tables, label projections, observed node properties, and node

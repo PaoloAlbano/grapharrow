@@ -41,7 +41,7 @@ _TableKey: TypeAlias = (
         tuple[DatasetFile, ...],
     ]
     | tuple[
-        Literal["node_property_columns", "node_property_range"],
+        Literal["node_property_columns", "node_property_range", "delta_adjacency"],
         tuple[DatasetFile, ...],
         tuple[str, ...],
     ]
@@ -88,6 +88,26 @@ class SnapshotTableCache:
                 return None
             self._entries.move_to_end(key)
             return entry.table if columns is None else entry.table.select(columns)
+
+    def cached_adjacency_prefix(
+        self, files: tuple[DatasetFile, ...], projection: tuple[str, ...]
+    ) -> tuple[pa.Table, int, bool] | None:
+        """Find the most recent matching projection and its unchanged physical prefix."""
+        with self._ready:
+            for key in reversed(self._entries):
+                if key[0] != "delta_adjacency" or key[2] != projection:
+                    continue
+                previous = key[1]
+                common = 0
+                for old, new in zip(previous, files, strict=False):
+                    if old != new:
+                        break
+                    common += 1
+                if common:
+                    entry = self._entries[key]
+                    self._entries.move_to_end(key)
+                    return entry.table, common, common == len(previous)
+        return None
 
     def retain(self, key: _TableKey, table: pa.Table) -> None:
         """Offer an already loaded table to the shared cache."""

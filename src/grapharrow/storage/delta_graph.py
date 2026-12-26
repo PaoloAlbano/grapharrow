@@ -550,8 +550,18 @@ class DeltaGraphStore:
     ) -> pa.Table:
         if predicates:
             return self._scan_adjacency(files, predicates, endpoint=endpoint)
-        # Delta adjacency references identify the snapshot and relationship type.
-        # Share the full scan even when its buffers exceed the retention budget.
+        if len(files) == 1 and self._snapshot_tables.max_bytes:
+            snapshot_id = _snapshot_id(files[0])
+            ranges = self._edge_ranges(snapshot_id)
+            if ranges and all(part.row_count > 0 for item in ranges for part in item.files):
+                physical = tuple(part for item in ranges for part in item.files)
+                projection = (endpoint, _name(files[0]), str(ranges[0].width))
+                with self._snapshot_tables.borrow(
+                    ("delta_adjacency", physical, projection),
+                    partial(self._assemble_adjacency, files, ranges, physical, projection),
+                ) as table:
+                    return table
+        # Unpartitioned databases still share scans by logical snapshot.
         direction: Literal["adjacency_by_source", "adjacency_by_dest"] = (
             "adjacency_by_source" if endpoint == "src_id" else "adjacency_by_dest"
         )
@@ -559,6 +569,49 @@ class DeltaGraphStore:
             (direction, files), partial(self._scan_adjacency, files, (), endpoint=endpoint)
         ) as table:
             return table
+
+    def _assemble_adjacency(
+        self,
+        files: tuple[DatasetFile, ...],
+        ranges: tuple[DeltaEdgeRange, ...],
+        physical: tuple[DatasetFile, ...],
+        projection: tuple[str, ...],
+    ) -> pa.Table:
+        """Reuse only complete, unchanged edge-ID ranges from a prior sorted scan."""
+        endpoint, rel_type, _ = projection
+        cached = self._snapshot_tables.cached_adjacency_prefix(physical, projection)
+        if cached is None:
+            return self._scan_adjacency(files, (), endpoint=endpoint)
+        previous, common, complete = cached
+        covered = 0
+        for index, item in enumerate(ranges):
+            if covered + len(item.files) > common:
+                remaining = ranges[index:]
+                break
+            covered += len(item.files)
+        else:
+            return self._scan_adjacency(files, (), endpoint=endpoint)
+        if not covered:
+            return self._scan_adjacency(files, (), endpoint=endpoint)
+        # A rewritten tail may delete edges or change their endpoints. Discard
+        # its old rows before adding the current version of the entire range.
+        if not complete or covered != common:
+            first = remaining[0]
+            cutoff = int(first.partition.removeprefix("edges-")) * first.width
+            previous = previous.filter(pc.less_equal(previous["edge_id"], cutoff))
+        tail = self._read_edge_partitions(
+            _snapshot_id(files[0]),
+            tuple(part.partition for part in remaining),
+            ds.field("rel_type") == rel_type,
+            sum(part.row_count for part in physical[covered:]),
+        ).cast(ADJACENCY_BY_SOURCE_SCHEMA)
+        if previous.num_rows + tail.num_rows != files[0].row_count:
+            return self._scan_adjacency(files, (), endpoint=endpoint)
+        if not tail.num_rows:
+            return previous
+        return pa.concat_tables([previous, tail]).sort_by(
+            [(endpoint, "ascending"), ("edge_id", "ascending")]
+        )
 
     def _scan_adjacency(
         self,

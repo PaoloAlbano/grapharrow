@@ -265,6 +265,66 @@ def test_delta_full_adjacency_scans_are_shared_per_snapshot_type_and_direction(
         assert scans == [old.snapshot_id] * 4 + [new.snapshot_id]
 
 
+@pytest.mark.parametrize("delta_database", ["local", "s3"], indirect=True)
+def test_delta_adjacency_reuses_only_unchanged_ranges_across_appends(
+    delta_database: tuple[str | Path, GraphArrowSettings], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from grapharrow.storage.delta_graph import DeltaGraphStore
+
+    path, settings = delta_database
+    settings = settings.model_copy(update={"edge_parquet_range_size": 2})
+    writer = build_application(path, settings=settings)
+    writer.use_cases.cypher.execute(
+        "CREATE (a:Probe)-[:LINK]->(b:Probe), (b)-[:OTHER]->(a), (b)-[:LINK]->(a), (b)-[:LINK]->(a)"
+    )
+    reader = build_application(path, settings=settings)
+    graph = reader.use_cases.graph
+    store = reader.repositories.graph
+    assert isinstance(store, DeltaGraphStore)
+    read = store._read_edge_partitions
+    reads = []
+
+    def observe(version, partitions, *args):
+        reads.append((version, partitions))
+        return read(version, partitions, *args)
+
+    monkeypatch.setattr(store, "_read_edge_partitions", observe)
+    with graph.borrow_snapshot() as old:
+        original = graph.load_adjacency_by_source_table(snapshot=old, rel_type="LINK")
+        assert original["edge_id"].to_pylist() == [1, 3, 4]
+        current = old
+        for expected in ([1, 5, 3, 4], [1, 5, 6, 3, 4]):
+            with writer.use_cases.graph.append_edges(((1, 2, "LINK", {}),), base=current) as edges:
+                assert edges is not None
+            current = graph.capture_snapshot()
+            last = store._edge_ranges(current.snapshot_id)[-1]
+            reads.clear()
+
+            def load(snapshot):
+                return graph.load_adjacency_by_source_table(snapshot=snapshot, rel_type="LINK")
+
+            with ThreadPoolExecutor(max_workers=4) as workers:
+                results = list(workers.map(load, [current] * 4))
+            assert reads == [(current.snapshot_id, (last.partition,))]
+            assert all(table["edge_id"].to_pylist() == expected for table in results)
+            assert graph.load_adjacency_by_source_table(snapshot=old, rel_type="LINK").equals(
+                original
+            )
+
+        writer.use_cases.cypher.execute("MATCH ()-[r:LINK]->() WHERE id(r) = 5 DELETE r")
+        current = graph.capture_snapshot()
+        reads.clear()
+        updated = graph.load_adjacency_by_source_table(snapshot=current, rel_type="LINK")
+        assert updated["edge_id"].to_pylist() == [1, 6, 3, 4]
+        assert reads == [(current.snapshot_id, (last.partition,))]
+        assert graph.load_adjacency_by_dest_table(snapshot=current, rel_type="LINK")[
+            "edge_id"
+        ].to_pylist() == [3, 4, 1, 6]
+        assert graph.load_adjacency_by_source_table(snapshot=current, rel_type="OTHER")[
+            "edge_id"
+        ].to_pylist() == [2]
+
+
 @pytest.mark.parametrize("delta_database", ["local"], indirect=True)
 def test_delta_checkpoint_interval_is_persisted_for_all_replicas(
     delta_database: tuple[str | Path, GraphArrowSettings], monkeypatch: pytest.MonkeyPatch
