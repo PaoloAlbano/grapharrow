@@ -30,6 +30,77 @@ def test_large_label_encoding_preserves_json_for_sliced_chunks(normalize: bool) 
 
 
 @pytest.mark.parametrize("backend", ["native", "delta"])
+def test_result_reuses_flat_lists_without_sharing_mutable_values(
+    tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if backend == "delta":
+        pytest.importorskip("deltalake")
+    app = build_application(tmp_path, settings=GraphArrowSettings(storage_backend=backend))
+    graph = app.use_cases.graph
+    graph.publish_records(
+        previous_state=graph.load_state(),
+        new_nodes=tuple(
+            NodeRecord(i, ("Person", "`A``B`"), {"tags": ["blue", "é"], "nested": [{"id": [i]}]})
+            for i in range(1, 4)
+        ),
+        new_edges=(
+            EdgeRecord(1, "LINK", 1, 2, {"tags": ["blue", "é"]}),
+            EdgeRecord(2, "LINK", 1, 3, {"tags": ["blue", "é"]}),
+        ),
+    )
+    labels = cypher_module._decode_labels
+    decode = cypher_module._decode_join_json_value
+    calls: Counter[str] = Counter()
+
+    def observe_labels(value: object) -> list[str]:
+        calls["labels"] += 1
+        return labels(value)
+
+    def observe_value(value: object) -> object:
+        result = decode(value)
+        if result == ["blue", "é"]:
+            calls["tags"] += 1
+        return result
+
+    monkeypatch.setattr(cypher_module, "_decode_labels", observe_labels)
+    monkeypatch.setattr(cypher_module, "_decode_join_json_value", observe_value)
+    query = "MATCH (a:Person)-[r:LINK]->(b:Person) RETURN a, r, b, b.tags AS tags ORDER BY id(b)"
+    first, second = app.use_cases.cypher.execute(query).rows
+    assert calls == {"labels": 1, "tags": 1}
+    first["a"]["labels"].append("new")
+    first["a"]["properties"]["tags"].clear()
+    first["a"]["properties"]["nested"][0]["id"].append(42)
+    assert first["b"]["labels"] == second["a"]["labels"] == ["Person", "A`B"]
+    assert first["tags"] == second["a"]["properties"]["tags"] == ["blue", "é"]
+    assert second["a"]["properties"]["nested"] == [{"id": [1]}]
+    first["tags"].clear()
+    assert first["b"]["properties"]["tags"] == second["tags"] == ["blue", "é"]
+    assert first["r"]["properties"]["tags"] == second["r"]["properties"]["tags"] == ["blue", "é"]
+    repeated = app.use_cases.cypher.execute(query).rows
+    assert calls == {"labels": 2, "tags": 2}
+    assert repeated[0]["a"] == second["a"]
+
+
+def test_result_decoder_bounds_reuse_and_preserves_nested_values() -> None:
+    decoder = cypher_module._ResultDecoder()
+    prefix = cypher_module._JOIN_JSON_PREFIX
+    for index in range(300):
+        assert decoder.labels(json.dumps([str(index)])) == [str(index)]
+        assert decoder.value(prefix + json.dumps([index])) == [index]
+    assert len(decoder._labels) == len(decoder._lists) == 256
+    assert decoder.value(prefix + "[0]") == [0]
+    assert decoder.value("ordinary text") == "ordinary text"
+    assert decoder.value(None) is None
+
+    fresh = cypher_module._ResultDecoder()
+    nested = prefix + '[{"tags":["blue"]}]'
+    fresh.value(nested)[0]["tags"].clear()
+    assert fresh.value(nested) == [{"tags": ["blue"]}]
+    assert fresh.value(prefix + json.dumps(["x" * 2048])) == ["x" * 2048]
+    assert not fresh._lists
+
+
+@pytest.mark.parametrize("backend", ["native", "delta"])
 def test_optional_binding_keeps_labels_nulls_and_nested_integers(
     tmp_path: Path, backend: str
 ) -> None:

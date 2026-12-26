@@ -8400,6 +8400,46 @@ def _build_query_result_from_table(
     return _materialize_query_result(return_items, bindings, entities=entities)
 
 
+class _ResultDecoder:
+    """Reuse small, flat lists within a result without sharing mutable output."""
+
+    _MAX_ENTRIES = 256
+    _MAX_LENGTH = 1024
+
+    def __init__(self) -> None:
+        self._labels: dict[str, list[str]] = {}
+        self._lists: dict[str, list[Any]] = {}
+
+    def labels(self, value: object) -> list[str]:
+        if not isinstance(value, str):
+            return _decode_labels(value)
+        cached = self._labels.get(value)
+        if cached is not None:
+            return cached.copy()
+        labels = _decode_labels(value)
+        if len(self._labels) < self._MAX_ENTRIES and len(value) <= self._MAX_LENGTH:
+            self._labels[value] = labels
+            return labels.copy()
+        return labels
+
+    def value(self, value: object) -> object:
+        if not isinstance(value, str) or not value.startswith(_JOIN_JSON_PREFIX):
+            return value
+        cached = self._lists.get(value)
+        if cached is not None:
+            return cached.copy()
+        decoded = _decode_join_json_value(value)
+        if (
+            len(self._lists) < self._MAX_ENTRIES
+            and len(value) <= self._MAX_LENGTH
+            and isinstance(decoded, list)
+            and all(type(item) in (str, int, float, bool, type(None)) for item in decoded)
+        ):
+            self._lists[value] = decoded
+            return decoded.copy()
+        return decoded
+
+
 def _materialize_query_result(
     return_items: tuple[ReturnItem, ...],
     bindings: pa.Table,
@@ -8410,11 +8450,12 @@ def _materialize_query_result(
     # binding columns columnar for joins/filters, then projects public node maps
     # or scalar properties only at the boundary returned to REST/Bolt/Python.
     """Build the intermediate plan, table, or result used by later stages."""
+    decoder = _ResultDecoder()
     projected_values: list[tuple[str, list[Any]]] = []
     for item in return_items:
         if item.scalar_expression is not None:
             values = [
-                _decode_join_json_value(v)
+                decoder.value(v)
                 for v in _evaluate_scalar_expression_array(
                     bindings, item.scalar_expression
                 ).to_pylist()
@@ -8423,10 +8464,12 @@ def _materialize_query_result(
             values = (
                 [deepcopy(value) for value in entities[item.variable]]
                 if entities is not None
-                else _project_bound_entity_values_from_table(bindings, item.variable)
+                else _project_bound_entity_values_from_table(bindings, item.variable, decoder)
             )
         else:
-            values = _project_bound_field_values_from_table(bindings, item.variable, item.field)
+            values = _project_bound_field_values_from_table(
+                bindings, item.variable, item.field, decoder
+            )
         projected_values.append((item.expression, values))
 
     rows: list[dict[str, Any]] = []
@@ -12102,16 +12145,19 @@ def _project_value(value: object, field: str | None) -> Any:
     raise QueryError(f"Unsupported bound value type: {type(value)!r}")
 
 
-def _project_node_from_row(record: Mapping[str, Any], variable: str) -> dict[str, Any] | None:
+def _project_node_from_row(
+    record: Mapping[str, Any], variable: str, decoder: _ResultDecoder | None = None
+) -> dict[str, Any] | None:
     """Project bindings into the columns or values needed by the next step."""
     prefix = f"{variable}."
     node_id = record.get(_binding_column_name(variable, _NODE_ID_FIELD))
     if node_id is None:
         return None
     labels_value = record.get(f"{prefix}labels")
-    labels = _decode_labels(labels_value)
+    labels = decoder.labels(labels_value) if decoder is not None else _decode_labels(labels_value)
+    decode = decoder.value if decoder is not None else _decode_join_json_value
     properties = {
-        column.removeprefix(prefix): _decode_join_json_value(value)
+        column.removeprefix(prefix): decode(value)
         for column, value in record.items()
         if column.startswith(prefix)
         and column
@@ -12125,19 +12171,22 @@ def _project_node_from_row(record: Mapping[str, Any], variable: str) -> dict[str
     }
     return {
         "id": node_id,
-        "labels": list(labels),
+        "labels": labels,
         "properties": properties,
     }
 
 
-def _project_edge_from_row(record: Mapping[str, Any], variable: str) -> dict[str, Any] | None:
+def _project_edge_from_row(
+    record: Mapping[str, Any], variable: str, decoder: _ResultDecoder | None = None
+) -> dict[str, Any] | None:
     """Project bindings into the columns or values needed by the next step."""
     prefix = f"{variable}."
     edge_id = record.get(f"{prefix}{_ENTITY_ID_FIELD}")
     if edge_id is None:
         return None
+    decode = decoder.value if decoder is not None else _decode_join_json_value
     properties = {
-        column.removeprefix(prefix): _decode_join_json_value(value)
+        column.removeprefix(prefix): decode(value)
         for column, value in record.items()
         if column.startswith(prefix)
         and column
@@ -12170,33 +12219,40 @@ def _project_bound_entity_from_row(
     raise QueryError(f"RETURN references an unknown bound entity: {variable}")
 
 
-def _project_bound_entity_values_from_table(table: pa.Table, variable: str) -> list[Any]:
+def _project_bound_entity_values_from_table(
+    table: pa.Table, variable: str, decoder: _ResultDecoder | None = None
+) -> list[Any]:
     """Project bindings into the columns or values needed by the next step."""
+    decoder = decoder or _ResultDecoder()
     if _is_node_binding_table(table, variable):
-        return _project_node_values_from_table(table, variable)
+        return _project_node_values_from_table(table, variable, decoder)
     if _is_edge_binding_table(table, variable):
-        return _project_edge_values_from_table(table, variable)
+        return _project_edge_values_from_table(table, variable, decoder)
     raise QueryError(f"RETURN references an unknown bound entity: {variable}")
 
 
-def _project_node_values_from_table(table: pa.Table, variable: str) -> list[dict[str, Any] | None]:
+def _project_node_values_from_table(
+    table: pa.Table, variable: str, decoder: _ResultDecoder
+) -> list[dict[str, Any] | None]:
     """Project bindings into the columns or values needed by the next step."""
     prefix = f"{variable}."
     source_columns = [name for name in table.column_names if name.startswith(prefix)]
     if not source_columns:
         raise QueryError(f"RETURN references an unknown bound entity: {variable}")
     projected = table.select(source_columns)
-    return [_project_node_from_row(record, variable) for record in projected.to_pylist()]
+    return [_project_node_from_row(record, variable, decoder) for record in projected.to_pylist()]
 
 
-def _project_edge_values_from_table(table: pa.Table, variable: str) -> list[dict[str, Any] | None]:
+def _project_edge_values_from_table(
+    table: pa.Table, variable: str, decoder: _ResultDecoder
+) -> list[dict[str, Any] | None]:
     """Project bindings into the columns or values needed by the next step."""
     prefix = f"{variable}."
     source_columns = [name for name in table.column_names if name.startswith(prefix)]
     if not source_columns:
         raise QueryError(f"RETURN references an unknown bound entity: {variable}")
     projected = table.select(source_columns)
-    return [_project_edge_from_row(record, variable) for record in projected.to_pylist()]
+    return [_project_edge_from_row(record, variable, decoder) for record in projected.to_pylist()]
 
 
 def _project_bound_field_from_row(record: Mapping[str, Any], variable: str, field: str) -> Any:
@@ -12213,6 +12269,7 @@ def _project_bound_field_values_from_table(
     table: pa.Table,
     variable: str,
     field: str,
+    decoder: _ResultDecoder,
 ) -> list[Any]:
     """Project bindings into the columns or values needed by the next step."""
     column = _resolve_table_field_array(table, variable=variable, field=field)
@@ -12223,8 +12280,8 @@ def _project_bound_field_values_from_table(
         raise QueryError(f"RETURN references an unknown binding: {source_column}")
     values = cast(list[Any], column.to_pylist())
     if field == "labels":
-        return [None if value is None else _decode_labels(value) for value in values]
-    return [_decode_join_json_value(value) for value in values]
+        return [None if value is None else decoder.labels(value) for value in values]
+    return [decoder.value(value) for value in values]
 
 
 def _project_with_items_table(table: pa.Table, with_items: tuple[WithItem, ...]) -> pa.Table:
