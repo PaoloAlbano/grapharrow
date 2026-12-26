@@ -229,9 +229,12 @@ class AdjacencyRowGroupReader:
                 return None
             return pa.concat_tables(tables) if tables else ADJACENCY_BY_SOURCE_SCHEMA.empty_table()
 
-        def scan() -> pa.Table | None:
-            if scan_reuse is None:
-                return None
+        def assemble_scan(reuse: dict[_Part, pa.Table]) -> pa.Table:
+            # Keep segment keys for later snapshots only when the scan fits.
+            # Otherwise a sequential scan would evict its own leading files.
+            keep_segments = (
+                len(files) > 1 and sum(file.row_count for file in files) * row_width <= cache_bytes
+            )
             tables = []
             for grouped, segments in groupby(
                 files, key=lambda file: descriptors.get(file) is not None
@@ -242,24 +245,41 @@ class AdjacencyRowGroupReader:
                 for file in segments:
                     description = descriptors[file]
                     assert description is not None
-                    tables.extend(self._scan_file(file, description, scan_reuse))
+                    if cache is not None and keep_segments:
+                        with cache.borrow(
+                            (direction, (file,)), partial(self._scan_file, file, description, reuse)
+                        ) as segment:
+                            tables.append(segment)
+                    else:
+                        tables.append(self._scan_file(file, description, reuse))
             return pa.concat_tables(tables)
+
+        def scan() -> pa.Table | None:
+            if scan_reuse is None:
+                return None
+            if cache is None:
+                return assemble_scan(scan_reuse)
+            # The partial reads differ between traversals, but the assembled
+            # adjacency is identical for the same ordered immutable files.
+            with cache.borrow((direction, files), partial(assemble_scan, scan_reuse)) as table:
+                return table
 
         return TraversalAdjacency(select, scan)
 
     def _scan_file(
         self, file: DatasetFile, groups: _FileGroups, cached: dict[_Part, pa.Table]
-    ) -> Iterator[pa.Table]:
+    ) -> pa.Table:
         missing = [group.index for group in groups.groups if (file, group) not in cached]
         if len(missing) == len(groups.groups):
-            yield self._read_groups(file, groups, missing)
-            return
+            return self._read_groups(file, groups, missing)
         scanned = self._read_groups(file, groups, missing) if missing else None
+        tables = []
         offset = 0
         for group in groups.groups:
             if (table := cached.get((file, group))) is not None:
-                yield table
+                tables.append(table)
             else:
                 assert scanned is not None
-                yield scanned.slice(offset, group.rows)
+                tables.append(scanned.slice(offset, group.rows))
                 offset += group.rows
+        return pa.concat_tables(tables)

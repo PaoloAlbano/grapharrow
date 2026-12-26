@@ -1,6 +1,8 @@
 """Verify Native adjacency layout and adaptive reads through published snapshots."""
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from typing import Any
 
 import pyarrow as pa
@@ -10,6 +12,7 @@ import pytest
 from grapharrow.app import GraphArrowApplication, build_application
 from grapharrow.config import GraphArrowSettings
 from grapharrow.domain import DatasetFile
+from grapharrow.domain.scan import ScanPredicate
 from grapharrow.repositories.graph import NODE_RANGE_SIZE
 
 pytestmark = pytest.mark.integration
@@ -114,9 +117,64 @@ def test_broad_frontier_scans_only_row_groups_missing_from_the_query(
     monkeypatch.setattr(parquet, "read_file_metadata", observe_metadata)
     monkeypatch.setattr(reader.repositories.graph, "_read_adjacency_segments", fail)
     query = "MATCH (:N {serial:1})-[:LINK*2]->(b:N) RETURN DISTINCT b.serial AS serial"
+    start = Barrier(10)
+
+    def execute(_: int) -> Any:
+        start.wait(timeout=10)
+        return reader.use_cases.cypher.execute(query).rows
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        assert list(pool.map(execute, range(10))) == [({"serial": 10},)] * 10
     assert reader.use_cases.cypher.execute(query).rows == ({"serial": 10},)
     assert group_reads == [[0], list(range(1, len(leaves) + 1))]
     assert len(footers) == 1
+
+
+def test_native_full_segment_reads_share_only_identical_unfiltered_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = build_application(tmp_path).use_cases.graph
+    far = NODE_RANGE_SIZE + 1
+    writer.create_nodes_bulk(table=pa.table({"serial": range(far)}), default_labels=("N",))
+    writer.create_edge_records_bulk(table=_link_table([1, far], [far, 1]))
+    reader = build_application(tmp_path)
+    graph = reader.use_cases.graph
+    store = reader.repositories.graph
+    read = store._read_adjacency_segments
+    scans = []
+
+    def observe(files, predicates=()):
+        scans.append(files)
+        return read(files, predicates)
+
+    monkeypatch.setattr(store, "_read_adjacency_segments", observe)
+    with graph.borrow_snapshot() as old:
+        start = Barrier(10)
+
+        def load(_: int) -> list[int]:
+            start.wait(timeout=10)
+            rows = graph.load_adjacency_by_source_table(snapshot=old, rel_type="LINK")
+            return rows["edge_id"].to_pylist()
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            assert list(pool.map(load, range(10))) == [[1, 2]] * 10
+        assert scans == [old.adjacency_by_source]
+        filtered = graph.load_adjacency_by_source_table(
+            snapshot=old, rel_type="LINK", predicates=(ScanPredicate("src_id", "=", far),)
+        )
+        assert filtered["edge_id"].to_pylist() == [2]
+        incoming = graph.load_adjacency_by_dest_table(snapshot=old, rel_type="LINK")
+        assert incoming["edge_id"].to_pylist() == [2, 1]
+        writer.create_edge_record(src_id=1, dst_id=2, rel_type="LINK", properties={})
+        new = graph.capture_snapshot()
+        assert graph.load_adjacency_by_source_table(snapshot=new, rel_type="LINK").num_rows == 3
+        assert graph.load_adjacency_by_source_table(snapshot=old, rel_type="LINK").num_rows == 2
+        assert scans == [
+            old.adjacency_by_source,
+            old.adjacency_by_source,
+            old.adjacency_by_dest,
+            new.adjacency_by_source,
+        ]
 
 
 def test_frontier_releases_inactive_groups_and_bounds_rereads_after_eviction(

@@ -22,6 +22,12 @@ within each relationship type. Selective reads use the active snapshot's file
 bounds to skip unrelated ranges. Small relationship additions and deletions
 replace the affected ranges and reuse the other immutable files.
 
+Concurrent Native readers share a full adjacency scan for the same ordered
+files and direction. This includes scans that start with different cached
+row groups. When the scan fits in the shared table cache, later readers can
+reuse it and a new snapshot can reuse unchanged segments. Larger scans can
+still share an in-flight read, but later requests may need to reload it.
+
 Existing single-file adjacency remains readable. A topology change rewrites
 the affected relationship type in the segmented layout. Native compaction
 rebuilds the indexes for the current graph in one new snapshot. Previous

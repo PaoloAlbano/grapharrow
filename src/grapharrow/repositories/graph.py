@@ -759,20 +759,16 @@ class GraphRepository:
                         keys = tuple(sorted(set(predicate.value)))
                         files = tuple(_files_covering_keys(files, keys))
                     break
-        if not predicates and self._snapshot_tables is not None:
+        cache = self._snapshot_tables
+        if not predicates and cache is not None:
             direction: Literal["adjacency_by_dest", "adjacency_by_source"] = (
                 "adjacency_by_dest" if column == "dst_id" else "adjacency_by_source"
             )
-            segments = [
-                (
-                    file,
-                    self._snapshot_tables.project_cached(
-                        (direction, (file,)), ADJACENCY_BY_SOURCE_SCHEMA.names
-                    ),
-                )
-                for file in files
-            ]
-            if any(table is not None for _, table in segments):
+
+            def assemble() -> pa.Table:
+                segments = [(file, cache.project_cached((direction, (file,)))) for file in files]
+                if not any(table is not None for _, table in segments):
+                    return self._read_adjacency_segments(files)
                 tables: list[pa.Table] = []
                 for cached, group in groupby(segments, key=lambda entry: entry[1] is not None):
                     if cached:
@@ -782,6 +778,9 @@ class GraphRepository:
                             self._read_adjacency_segments(tuple(file for file, _ in group))
                         )
                 return pa.concat_tables(tables)
+
+            with cache.borrow((direction, files), assemble) as table:
+                return table
         return self._read_adjacency_segments(files, predicates)
 
     def _read_adjacency_segments(
