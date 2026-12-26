@@ -107,6 +107,7 @@ class _PropertyProjectionLoader:
     lookup: Callable[[str, dict[str, object]], pa.Table | None] | None = None
     scan: PropertyTableScan | None = None
     schema: Callable[[str], pa.Schema] | None = None
+    bind_full_nodes: Callable[[pa.Table, str], pa.Table] | None = None
 
     def __call__(self, label: str, fields: set[str] | None = None) -> pa.Table:
         return self.load(label, fields)
@@ -1195,11 +1196,25 @@ class CypherQueryUseCase:
             )
             return _normalize_property_table_schema(table) if table is not None else None
 
+        full_columns: dict[str, pa.Array | pa.ChunkedArray] | None = None
+
+        def bind_full_nodes(nodes: pa.Table, variable: str) -> pa.Table:
+            # Only the pinned table is shared. A slice can have different inferred types.
+            nonlocal full_columns
+            if nodes is not state.node_table:
+                return _node_binding_table_from_canonical_table(
+                    nodes, variable, requested_fields=None
+                )
+            if full_columns is None:
+                full_columns = _canonical_node_columns(nodes, requested_fields=None)
+            return _bind_node_columns(full_columns, variable)
+
         return _PropertyProjectionLoader(
             load,
             lookup,
             load,
             schema,
+            bind_full_nodes=bind_full_nodes,
         )
 
     def _edge_property_loader_for_state(
@@ -13566,6 +13581,12 @@ def _node_binding_table(
     """Handle node-specific matching, projection, or lookup logic for Cypher."""
     if isinstance(nodes, pa.Table):
         if (
+            requested_fields is None
+            and isinstance(node_property_loader, _PropertyProjectionLoader)
+            and node_property_loader.bind_full_nodes is not None
+        ):
+            return node_property_loader.bind_full_nodes(nodes, variable)
+        if (
             pattern is not None
             and node_property_loader is not None
             and _can_use_node_property_projection(pattern, requested_fields)
@@ -13759,7 +13780,19 @@ def _node_binding_table_from_canonical_table(
     *,
     requested_fields: set[str] | None,
 ) -> pa.Table:
-    """Handle node-specific matching, projection, or lookup logic for Cypher."""
+    columns = _canonical_node_columns(table, requested_fields=requested_fields)
+    return _bind_node_columns(columns, variable)
+
+
+def _bind_node_columns(columns: dict[str, pa.Array | pa.ChunkedArray], variable: str) -> pa.Table:
+    """Give each variable its own names while sharing immutable Arrow buffers."""
+    return pa.table({_binding_column_name(variable, name): data for name, data in columns.items()})
+
+
+def _canonical_node_columns(
+    table: pa.Table, *, requested_fields: set[str] | None
+) -> dict[str, pa.Array | pa.ChunkedArray]:
+    """Decode canonical properties and infer the Arrow types before binding a variable."""
     reserved_fields = {_NODE_ID_FIELD, _ENTITY_ID_FIELD, "__join_id", "labels"}
     if requested_fields is None:
         properties = [
@@ -13784,18 +13817,16 @@ def _node_binding_table_from_canonical_table(
         )
 
     columns: dict[str, pa.Array | pa.ChunkedArray] = {
-        _binding_column_name(variable, _ENTITY_ID_FIELD): table["node_id"],
-        _binding_column_name(variable, _NODE_ID_FIELD): table["node_id"],
-        _binding_column_name(variable, "__join_id"): table["node_id"],
-        _binding_column_name(variable, "labels"): _encode_binding_labels(
-            table["labels"], normalize=True
-        ),
+        _ENTITY_ID_FIELD: table["node_id"],
+        _NODE_ID_FIELD: table["node_id"],
+        "__join_id": table["node_id"],
+        "labels": _encode_binding_labels(table["labels"], normalize=True),
     }
     for property_name in property_names:
-        columns[_binding_column_name(variable, property_name)] = _property_binding_array(
+        columns[property_name] = _property_binding_array(
             [item.get(property_name) for item in properties]
         )
-    return pa.table(columns)
+    return columns
 
 
 def _can_use_node_property_projection(
