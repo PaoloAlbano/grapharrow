@@ -68,7 +68,7 @@ def loads(payload: str, *, public: bool = False) -> Any:
     return value
 
 
-def loads_property_map(payload: str) -> Any:
+def loads_property_map(payload: str, *, public: bool = False) -> Any:
     """Decode canonical property objects while preserving stored values and types."""
     if isinstance(payload, str) and payload.startswith("{"):
         try:
@@ -77,7 +77,7 @@ def loads_property_map(payload: str) -> Any:
                 return properties
         except (orjson.JSONDecodeError, RecursionError):
             pass
-    return loads(payload)
+    return loads(payload, public=public)
 
 
 def _has_ambiguous_float(values: Iterable[Any]) -> bool:

@@ -18,6 +18,8 @@ from pydantic import ValidationError
 from grapharrow.ana.sessions import SessionNotFound
 from grapharrow.app import GraphArrowApplication, build_application  # noqa: E402
 from grapharrow.config import GraphArrowSettings  # noqa: E402
+from grapharrow.core import property_codec
+from grapharrow.core.temporal import Duration, TemporalResult
 from grapharrow.interfaces.ana import _TOOL_RESPONSE
 from grapharrow.interfaces.rest import create_rest_app  # noqa: E402
 from grapharrow.use_cases.ana import (  # noqa: E402
@@ -55,6 +57,55 @@ def backend(application: GraphArrowApplication) -> Any:
 
 def _fetch(graph: GraphArrowAgentBackend, handle: dict[str, Any], **args: Any) -> dict[str, Any]:
     return graph.call("fetch", {"from": handle["handle"], **args})
+
+
+@pytest.mark.parametrize("storage", ["native", "delta"])
+def test_node_scan_decodes_properties_with_public_fallbacks(
+    tmp_path: Path, storage: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if storage == "delta":
+        pytest.importorskip("deltalake")
+    app = build_application(tmp_path, settings=GraphArrowSettings(storage_backend=storage))
+    duration = Duration(1, 2, 3)
+    graph = app.use_cases.graph
+    for properties in (
+        {"name": "Zoë", "nested": {"flags": [True, None]}},
+        {"name": "東京", "nested": {"ids": [2**64 + 1, None]}},
+        {"name": "Time", "nested": {"elapsed": duration}},
+    ):
+        graph.create_node(labels=("Person",), properties=properties)
+
+    with GraphArrowAgentBackend(app) as agent:
+        # Schema discovery also decodes maps. Count only the scan itself.
+        decode = property_codec.orjson.loads
+        decoded: list[str] = []
+
+        def observe(payload: str) -> Any:
+            decoded.append(payload)
+            return decode(payload)
+
+        monkeypatch.setattr(property_codec.orjson, "loads", observe)
+        handle = agent.call("node_scan", {"label": "Person", "limit": 3})["handle"]
+        assert decoded == agent._state.node_table["properties_json"].to_pylist()[:2]
+        projection = agent.call(
+            "project",
+            {
+                "from": handle,
+                "select": [
+                    {"var": "person", "property": "name", "alias": "name"},
+                    {"var": "person", "property": "nested", "alias": "nested"},
+                ],
+            },
+        )
+        rows = _fetch(agent, projection)["rows"]
+        assert rows[:2] == [
+            ["Zoë", {"flags": [True, None]}],
+            ["東京", {"ids": [2**64 + 1, None]}],
+        ]
+        elapsed = rows[2][1]["elapsed"]
+        assert isinstance(elapsed, TemporalResult)
+        assert elapsed.temporal == duration
+        assert elapsed == str(duration)
 
 
 def test_native_schema_search_expand_project_and_fetch(backend: Any) -> None:

@@ -361,7 +361,7 @@ class GraphArrowAgentBackend(AnaRuntime):
     def _node_payload(self, row: dict[str, Any]) -> EntityPayload:
         payload = EntityPayload(
             labels=list(row["labels"]),
-            properties=property_codec.loads(row["properties_json"], public=True),
+            properties=property_codec.loads_property_map(row["properties_json"], public=True),
         )
         payload.reference = EntityReference(self._owner, str(row["node_id"]))
         return payload
