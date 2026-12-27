@@ -36,7 +36,7 @@ when it uses an unsupported GraphArrow feature.
 Supported query families include reads, multiple `WITH`/`UNWIND` stages,
 unions, read subqueries, optional patterns and selected graph writes.
 Some metadata/discovery statements have
-dedicated compatibility handling. See [Cypher V1](cypher-v1.md) for the current
+dedicated compatibility handling. See [Cypher](cypher-v1.md) for the current
 scope and restrictions.
 
 ## Planning and execution

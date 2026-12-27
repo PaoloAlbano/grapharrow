@@ -1,7 +1,23 @@
 # GraphArrow Documentation
 
-This directory contains project documentation and shareable technical analysis.
-All versioned documents, source code and comments are written in English.
+Start with [installation](getting-started/install.md) and a
+[first query](getting-started/first-query.md). To serve a graph, follow
+[the local server guide](getting-started/server.md) or
+[deploy with Helm](kubernetes.md#quickstart-on-a-single-pvc).
+For shared deployments, [choose a storage backend](getting-started/storage.md).
+
+## Preview the site
+
+Run `make docs` from the repository root and open
+[the local preview](http://127.0.0.1:8001/grapharrow/). The server reloads
+when the guides change. Run `make docs-build` to validate the site and
+build it into `dist/docs`. The documentation tools use an isolated uv
+environment.
+
+The [documentation workflow](../.github/workflows/docs.yml) validates
+changes on pull requests and pushes to `main`. To publish, select
+**GitHub Actions** as the source in **Settings → Pages**, then run the
+**Documentation** workflow from `main`.
 
 ## Technical guides
 
@@ -17,9 +33,9 @@ All versioned documents, source code and comments are written in English.
   configuration, physical storage locations and format preservation.
 - [Transactions and Sessions](transactions.md): write visibility, explicit Bolt
   transactions, embedded session behavior and writer-coordination limits.
-- [Cypher V1](cypher-v1.md): supported query features, execution and limitations.
-- [Known Cypher Issues](known-cypher-issues.md): reproducible correctness defects
-  and current conformance limits.
+- [Cypher](cypher-v1.md): supported query features, execution and limitations.
+- [Cypher compatibility](known-cypher-issues.md): supported traversal bounds,
+  language limits and openCypher audit results.
 - [Query Execution Architecture](query-execution-architecture.md): parsing,
   compilation, planning, storage access and public interfaces.
 - [Engine Performance](engine-performance.md): discovery, bounded aggregation and
@@ -48,8 +64,6 @@ All versioned documents, source code and comments are written in English.
   engine through native Cypher, REST, Bolt, explicit transactions and ANA workflows.
 - [ANA Seed Filtering and Ranked Discovery](benchmarks/ana-seed-discovery.md)
   measures filtering before payload construction and uncached entity resolution.
-- [Data Access Backend Evaluation](data-access-backend-evaluation.md): the
-  rationale for using PyArrow as the storage and execution substrate.
 - [Benchmark Reports](benchmarks/): recorded results, comparisons and supporting profiles.
 
 Benchmark reports describe the configuration and code available when each run

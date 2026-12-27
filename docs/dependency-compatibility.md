@@ -63,9 +63,8 @@ do not require them. Missing SDKs produce an error naming the required extra.
 ```sh
 uv sync --locked --extra s3
 uv run --frozen --extra s3 grapharrow-server --path s3://my-bucket/my-db
-pip install 'grapharrow[s3]'
-# Before PyPI publication, use a downloaded release wheel instead:
-pip install './grapharrow-<version>-py3-none-any.whl[s3]'
+# For a downloaded release wheel, use its exact filename.
+python -m pip install './grapharrow-X.Y.Z-py3-none-any.whl[s3]'
 ```
 
 The default Docker image includes all provider SDKs. Their Python modules are
@@ -97,10 +96,8 @@ See [Storage Backends](storage-backends.md) for backend selection and guarantees
 
 ## Storage compatibility
 
-The dependency update does not introduce a new snapshot manifest or Parquet
-layout. Reads still validate dataset schemas and use canonical values when a
-property projection cannot preserve their types. This does not guarantee
-compatibility with every externally generated Parquet schema or optional cloud
-backend. See [Parquet Predicate Pushdown](parquet-predicate-pushdown.md) for
+GraphArrow validates dataset schemas and uses canonical values when a
+property projection cannot preserve their types. See
+[Parquet Predicate Pushdown](parquet-predicate-pushdown.md) for
 supported physical types and [object-storage testing](real-object-storage-testing.md)
 for testing a configured cloud account.

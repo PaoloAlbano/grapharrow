@@ -19,7 +19,7 @@ The project is experimental: query APIs and storage formats are evolving.
 It provides embedded Python, REST, Bolt and ANA agent interfaces. See the
 [supported Cypher subset](docs/cypher-v1.md) and
 [ANA HTTP interface](docs/ana-interface.md) before integrating it.
-Cypher support is incomplete; see the [correctness status and remaining gaps](docs/known-cypher-issues.md).
+See [Cypher compatibility](docs/known-cypher-issues.md) for language limits and the openCypher audit.
 The [transaction and session guide](docs/transactions.md) explains write
 visibility, local writer coordination, conflict handling and object-storage limits.
 
@@ -442,8 +442,11 @@ the compiler/executor internals.
 
 ## Documentation
 
-See the [documentation index](docs/README.md) for technical guides and benchmark
-reports. Versioned documentation, source code and comments are written in English.
+Start with [installation](docs/getting-started/install.md),
+[your first query](docs/getting-started/first-query.md) or
+[a local server](docs/getting-started/server.md). For Kubernetes, see the
+[Helm quickstart](docs/kubernetes.md#quickstart-on-a-single-pvc).
+The [documentation index](docs/README.md) lists the technical guides and benchmarks.
 
 The [ANA HTTP interface](docs/ana-interface.md) provides agent tool calls and
 workflow sessions on `grapharrow-server` by default. Configure `ANA_AUTH_FILE`

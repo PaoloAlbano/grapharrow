@@ -1,32 +1,30 @@
 # Deploying GraphArrow on Kubernetes
 
-The [GraphArrow chart](../charts/grapharrow/) runs HTTP (REST and ANA) and Bolt
-as separate containers in each GraphArrow pod. Use Kubernetes 1.27 or newer
-and Helm 3. Release chart packages default to the runtime image for the
-GraphArrow version shipped with that package. Set `image.tag` to select a
-version or `image.digest` to pin a particular build.
+The GraphArrow Helm chart runs REST and ANA in one container and Bolt in
+another. Start with a single pod on a persistent volume claim (PVC), or choose
+a [Native writer and read replicas](#native-writer-and-read-replicas) or
+[multiple Delta replicas](#multiple-replicas-on-s3-or-azure).
 
-| Deployment | Storage | Endpoint |
-| --- | --- | --- |
-| Native on a PVC | One pod, one PVC shared by HTTP and Bolt | Service points directly to the pod |
-| Native on object storage | One writer pod and separate read-only pods sharing an `s3://` or `az://` URI | Separate writer and reader Services |
-| Delta | One or more pods sharing an `s3://` or `az://` database URI | Service points to HAProxy gateways |
+??? note "Compare deployment profiles"
+
+    | Deployment | Storage | Endpoint |
+    | --- | --- | --- |
+    | Native on a PVC | One pod, one PVC shared by HTTP and Bolt | Service points directly to the pod |
+    | Native on object storage | One writer pod and separate read-only pods sharing an `s3://` or `az://` URI | Separate writer and reader Services |
+    | Delta | One or more pods sharing an `s3://` or `az://` database URI | Service points to HAProxy gateways |
+
+    See the [chart source](../charts/grapharrow/) for the full values list.
+    Set `image.tag` to select a version or `image.digest` to pin a particular build.
 
 ## Quickstart on a single PVC
 
-Use `kubectl` with the target cluster, Helm 3, Python 3 and a default
-StorageClass. Open a [GraphArrow release](https://github.com/PaoloAlbano/grapharrow/releases)
-and copy the download URL labeled **Helm chart**. For a stable release
-`vX.Y.Z`, the chart is `grapharrow-X.Y.Z.tgz`. For a Nightly build
-`X.Y.Z.devN`, it is `grapharrow-X.Y.Z-dev.N.tgz`. For older releases, look
-for the `grapharrow-*.tgz` asset. The package supplies the corresponding
-GraphArrow image version.
+Use Kubernetes 1.27 or newer with a default StorageClass, `kubectl`,
+Helm 3, Python 3 and curl. The chart uses the GraphArrow image for the
+same release.
+
+### Create the credentials
 
 ```sh
-CHART_URL='https://github.com/PaoloAlbano/grapharrow/releases/download/<release-tag>/<chart-file>.tgz'
-CHART=${CHART_URL##*/}
-curl --fail --location "$CHART_URL" --output "$CHART"
-
 kubectl create namespace grapharrow
 python3 - <<'PYTHON' | kubectl --namespace grapharrow create -f -
 import json
@@ -46,12 +44,40 @@ print(json.dumps({
     },
 }))
 PYTHON
+```
 
-helm upgrade --install grapharrow "$CHART" \
+### Install and verify
+
+The command looks up the chart in the [latest stable release](https://github.com/PaoloAlbano/grapharrow/releases/latest)
+and passes its download URL directly to Helm. Run it again to upgrade to
+the latest stable release.
+
+```sh
+CHART_URL=$(
+  curl -fsSL https://api.github.com/repos/PaoloAlbano/grapharrow/releases/latest |
+  python3 -c '
+import json, sys
+assets = json.load(sys.stdin)["assets"]
+charts = [
+    a for a in assets
+    if a["name"].startswith("grapharrow-") and a["name"].endswith(".tgz")
+]
+if len(charts) != 1:
+    sys.exit("Expected one GraphArrow Helm chart in the latest release")
+print(charts[0]["browser_download_url"])
+'
+) &&
+helm upgrade --install grapharrow "$CHART_URL" \
   --namespace grapharrow --wait --timeout 5m \
-  --set auth.existingSecret=grapharrow-auth
+  --set auth.existingSecret=grapharrow-auth &&
 helm test grapharrow --namespace grapharrow --logs
 ```
+
+??? note "Pin a specific version"
+
+    Set `CHART_URL` to the **Helm chart** URL from the
+    [release assets](https://github.com/PaoloAlbano/grapharrow/releases)
+    and run the two Helm commands.
 
 The test pod uses the existing authentication Secret and connects through
 the release Service. It runs `RETURN 1 AS ok` via REST and Bolt,
@@ -59,10 +85,16 @@ then verifies an authenticated ANA session and tool result. It closes the
 ANA session after checking the result. For client connections, see
 [Connect and expose the Service](#connect-and-expose-the-service).
 
-If installation times out, check the pod and PVC status with
-`kubectl --namespace grapharrow get pods,pvc`. Describe a pending pod or PVC
-to see missing Secret keys or storage provisioning errors. For startup
-errors on a running pod, check its `http` and `bolt` container logs.
+??? note "If installation times out"
+
+    Check the pod and PVC status with `kubectl --namespace grapharrow get pods,pvc`.
+    Describe a pending pod or PVC to see missing Secret keys or storage
+    provisioning errors. For a running pod, check both containers' logs.
+
+    ```sh
+    kubectl -n grapharrow logs grapharrow-0 -c http
+    kubectl -n grapharrow logs grapharrow-0 -c bolt
+    ```
 
 ### Use an existing Secret or PVC
 
@@ -84,9 +116,20 @@ against it, set `storage.pvc.existingClaim` to the retained claim
 HTTP and Bolt while readers may run concurrently. The chart requires one
 GraphArrow replica for a writable Native release.
 
-For a Native values file with initial CPU and memory requests, unpack the
-chart and use `profiles/native.yaml`. A source checkout has the same profiles
-under `charts/grapharrow/profiles/`.
+## Get the deployment profiles
+
+The replica examples use values files from the same package as the deployed
+chart. Reuse `CHART_URL` from [Install and verify](#install-and-verify).
+For a replica-only deployment, run just the `CHART_URL=$(...)` assignment
+from that step, then extract the profiles.
+
+```sh
+helm pull "$CHART_URL" --untar --untardir chart
+```
+
+The profiles are in `chart/grapharrow/profiles/`. For a single Native pod
+with CPU and memory requests, use `native.yaml`. A source checkout contains
+the same profiles under `charts/grapharrow/profiles/`.
 
 ## Native writer and read replicas
 
@@ -102,16 +145,14 @@ Using the profiles from the chart archive, install the writer first so it
 can publish an initial snapshot. Then install the readers.
 
 ```sh
-mkdir -p chart
-tar -xzf "$CHART" -C chart
 DATABASE_URI='s3://my-bucket/graphs/native'
 
-helm upgrade --install grapharrow-writer "$CHART" \
+helm upgrade --install grapharrow-writer "$CHART_URL" \
   --namespace grapharrow --wait --timeout 5m \
   -f chart/grapharrow/profiles/native-writer.yaml \
   --set-string storage.uri="$DATABASE_URI"
 
-helm upgrade --install grapharrow-readers "$CHART" \
+helm upgrade --install grapharrow-readers "$CHART_URL" \
   --namespace grapharrow --wait --timeout 5m \
   -f chart/grapharrow/profiles/native-readers.yaml \
   --set-string storage.uri="$DATABASE_URI"
@@ -144,12 +185,7 @@ target namespace and configure provider credentials as a separate Secret.
 The chart passes the storage Secret as environment variables to HTTP and Bolt.
 See [Delta Lake setup](storage-backends.md#delta-lake-setup) for provider settings.
 
-Extract the profiles from the downloaded package.
-
-```sh
-mkdir -p chart
-tar -xzf "$CHART" -C chart
-```
+Use the [deployment profiles](#get-the-deployment-profiles) for your storage provider.
 
 ### Delta on S3
 
@@ -161,7 +197,7 @@ temporary session credentials. Keep the file private.
 ```sh
 kubectl --namespace grapharrow create secret generic grapharrow-s3-storage \
   --from-env-file=s3.env
-helm upgrade --install grapharrow-s3 "$CHART" \
+helm upgrade --install grapharrow-s3 "$CHART_URL" \
   --namespace grapharrow --wait --timeout 5m \
   --values chart/grapharrow/profiles/delta-s3.yaml \
   --set-string storage.uri=s3://my-bucket/graphs/production
@@ -177,7 +213,7 @@ Keep the file private.
 ```sh
 kubectl --namespace grapharrow create secret generic grapharrow-azure-storage \
   --from-env-file=azure.env
-helm upgrade --install grapharrow-azure "$CHART" \
+helm upgrade --install grapharrow-azure "$CHART_URL" \
   --namespace grapharrow --wait --timeout 5m \
   --values chart/grapharrow/profiles/delta-azure.yaml \
   --set-string storage.uri=az://my-container/graphs/production
@@ -261,8 +297,6 @@ command in each gateway pod, and scale the StatefulSet. Target the desired
 cluster through your current kubeconfig or pass `--context`.
 
 ```sh
-mkdir -p chart
-tar -xzf "$CHART" -C chart
 python3 chart/grapharrow/files/scale_down.py grapharrow-readers \
   --namespace grapharrow --grace-seconds 60
 ```
@@ -308,7 +342,7 @@ Without a metrics Secret, the endpoint uses the REST token.
 openssl rand -hex 32 | tr -d '\n' | kubectl -n grapharrow create secret generic \
   grapharrow-metrics --from-file=metrics-token=/dev/stdin
 
-helm upgrade grapharrow "$CHART" --namespace grapharrow --wait --reuse-values \
+helm upgrade grapharrow "$CHART_URL" --namespace grapharrow --wait --reuse-values \
   --set requestMetrics.existingSecret=grapharrow-metrics
 kubectl -n grapharrow apply -f examples/kubernetes/prometheus/podmonitor.yaml
 ```
@@ -363,8 +397,18 @@ Clients open new ANA sessions on the restored deployment.
 kubectl -n grapharrow port-forward service/grapharrow 8000:8000 7687:7687
 ```
 
-Use the [HTTP and Bolt client examples](server-configuration.md) on those local
-ports.
+In another terminal, try a REST query using the token from the Secret.
+
+```sh
+TOKEN=$(kubectl -n grapharrow get secret grapharrow-auth \
+  -o jsonpath='{.data.rest-token}' | base64 -d)
+curl -fsS http://127.0.0.1:8000/v1/query \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"RETURN 1 AS value"}'
+```
+
+For ANA and Bolt, see [client examples](server-configuration.md#verify-the-three-interfaces).
 
 ### HTTPS for REST and ANA
 

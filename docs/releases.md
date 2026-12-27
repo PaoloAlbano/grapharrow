@@ -151,7 +151,7 @@ For a release version `X.Y.Z`, the workflow creates a GitHub Release containing:
 Install the wheel downloaded from the release with:
 
 ```sh
-python -m pip install ./grapharrow-0.1.0-py3-none-any.whl
+python -m pip install ./grapharrow-*-py3-none-any.whl
 ```
 
 The wheel's dependencies use the requirement ranges in its metadata; installing
@@ -201,4 +201,4 @@ version for changed artifacts, and never move a published tag.
 
 This process validates distribution and the implemented subset. It does not
 establish complete openCypher conformance; review the
-[known Cypher issues](known-cypher-issues.md) when evaluating a release.
+[Cypher compatibility guide](known-cypher-issues.md) when evaluating a release.

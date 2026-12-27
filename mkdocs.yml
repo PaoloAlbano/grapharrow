@@ -1,0 +1,94 @@
+site_name: GraphArrow
+site_description: Build and query a property graph with Python, PyArrow and Parquet.
+site_url: https://paoloalbano.github.io/grapharrow/
+repo_url: https://github.com/PaoloAlbano/grapharrow
+repo_name: PaoloAlbano/grapharrow
+edit_uri: edit/main/docs/
+site_dir: dist/docs
+strict: true
+validation:
+  links:
+    anchors: warn
+
+theme:
+  name: material
+  language: en
+  font: false
+  logo: assets/grapharrow.jpg
+  favicon: assets/grapharrow.jpg
+  icon:
+    repo: fontawesome/brands/github
+  palette:
+    - scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.path
+    - navigation.top
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+
+plugins:
+  - search
+hooks:
+  - .github/docs_hooks.py
+extra_css:
+  - assets/grapharrow.css
+markdown_extensions:
+  - attr_list
+  - md_in_html
+  - tables
+  - admonition
+  - pymdownx.details
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - toc:
+      permalink: true
+      toc_depth: 3
+
+exclude_docs: |
+  README.md
+  benchmarks/
+  data-access-backend-evaluation.md
+
+nav:
+  - Get started:
+      - Overview: index.md
+      - Installation: getting-started/install.md
+      - First query: getting-started/first-query.md
+      - Start a server: getting-started/server.md
+      - Native or Delta Lake?: getting-started/storage.md
+      - Deploy with Helm: kubernetes.md
+  - Interfaces:
+      - Cypher: cypher-v1.md
+      - Cypher compatibility: known-cypher-issues.md
+      - REST, ANA and Bolt: server-configuration.md
+      - ANA tools and sessions: ana-interface.md
+      - Transactions: transactions.md
+      - MCP: mcp-interface-design.md
+      - Compare interfaces: interface-comparison.md
+  - Operations:
+      - Storage backends: storage-backends.md
+      - Dependencies: dependency-compatibility.md
+      - Object storage testing: real-object-storage-testing.md
+      - Releases: releases.md
+  - Engine:
+      - Query execution: query-execution-architecture.md
+      - Planner: planner-v1.md
+      - Columnar Cypher: cypher-columnar-execution.md
+      - Parquet filters: parquet-predicate-pushdown.md
+      - Performance: engine-performance.md

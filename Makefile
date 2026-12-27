@@ -1,4 +1,5 @@
 UV ?= uv
+DOCS = $(UV) run --no-project --python 3.12 --with-requirements .github/docs-requirements.txt mkdocs
 PYTHON ?= python3
 TEST_WORKERS ?= auto
 # Reference fixtures and the comparison report use shared resources.
@@ -20,11 +21,14 @@ TCK_OUTPUT ?= $(TCK_CACHE_DIR)/cases.jsonl
 .PHONY: version
 .PHONY: tck
 .PHONY: test-rustfs
+.PHONY: docs docs-build docs-serve
 
 help:
 	@printf "Available targets:\n"
 	@printf "  make sync         Install runtime dependencies with uv\n"
 	@printf "  make sync-dev     Install development dependencies with uv\n"
+	@printf "  make docs         Preview the documentation at http://127.0.0.1:8001/grapharrow/\n"
+	@printf "  make docs-build   Validate and build the documentation into dist/docs\n"
 	@printf "  make lint         Run Ruff lint checks\n"
 	@printf "  make format       Format the repository with Ruff\n"
 	@printf "  make format-check Check formatting with Ruff\n"
@@ -64,6 +68,14 @@ help:
 	@printf "  make version BUMP=tag VERSION=X.Y.Z  Create and push a specific stable tag\n"
 	@printf "  make version BUMP=minor DRY_RUN=1  Preview the release tag and commit\n"
 	@printf "  make clean        Remove local tool caches\n"
+
+docs: docs-serve
+
+docs-serve:
+	$(DOCS) serve --dev-addr 127.0.0.1:8001
+
+docs-build:
+	$(DOCS) build --strict
 
 version:
 	$(if $(strip $(BETA)),$(error Use a final version bump. Nightly builds run once a week))

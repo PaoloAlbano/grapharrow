@@ -1,6 +1,7 @@
 # Server Startup and Authentication
 
-GraphArrow has two server commands. For local development, point both at the
+For a quick REST example, see [Start a local server](getting-started/server.md).
+For a deployment with all three interfaces, use the commands below. Point both at the
 same Native database directory. For replicas on shared Delta storage, see
 [Multiple replicas on Kubernetes](#multiple-replicas-on-kubernetes).
 

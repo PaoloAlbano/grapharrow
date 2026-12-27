@@ -48,7 +48,7 @@ process, CLI, or embedded client. Embedded clients can also pass
 `GraphArrowSettings(storage_backend="delta")` to `Database`.
 
 Delta uses the delta-rs object store client. Set the S3 and Azure credentials
-with the [GraphArrow storage settings](../README.md#real-object-storage) or the
+with the [GraphArrow storage settings](kubernetes.md#multiple-replicas-on-s3-or-azure) or the
 credential environment variables supported by delta-rs. S3 needs atomic
 create-if-absent writes for `_delta_log` objects. GraphArrow selects the ETag
 conditional mode for S3-compatible storage.
@@ -265,16 +265,12 @@ rejected. The command releases only the identified incarnation's pins.
   Managed Delta retention controls when older snapshots expire. `vacuum`
   is currently available for Native storage. Use GraphArrow as the sole
   writer to its table, including for maintenance.
-- Integration tests cover local disk and Moto S3. Simulated object-store
-  tests kill a writer after staging Parquet files, and again after the
-  provider accepts the log commit but before the writer receives its
-  response. In both cases, readers and REST retries see an atomic graph
-  and receipt. The same tests were verified with Azurite 3.37. Tests
-  against real S3 and Azure accounts are pending.
+- For provider-specific setup and verification, see
+  [object storage testing](real-object-storage-testing.md).
 
 ## Native behavior and storage contracts
 
-Native keeps its existing Parquet layout and snapshot history. It serializes
+Native stores graph data in Parquet files and retains snapshot history. It serializes
 writes through one writer instance and uses conditional head publication.
 Selective relationship property updates use immutable Parquet ranges. See
 [Engine Performance](engine-performance.md) for the selective path and

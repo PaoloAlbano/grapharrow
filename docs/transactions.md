@@ -25,7 +25,7 @@ statement publishes at most one snapshot.
 Within an explicit Bolt transaction, a failed statement discards its own
 changes. The connection enters Bolt's failed state and the client can
 roll back or reset the transaction. See
-[Writer Coordination and Storage Limits](#writer-coordination-and-storage-limits)
+[Atomic Publication](#atomic-publication)
 for publication failures and storage durability.
 
 ## Embedded Context Managers

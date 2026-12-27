@@ -1,11 +1,9 @@
-# Cypher V1 in GraphArrow
+# Cypher in GraphArrow
 
-GraphArrow implements a subset of Cypher over snapshot-based Arrow/Parquet
-storage. This guide describes the current execution model, supported query
-families and limitations. Parsing the full openCypher grammar does not imply
-that every valid Cypher query can be executed.
-The [correctness status](known-cypher-issues.md) describes recent fixes and
-remaining validation and execution gaps.
+Use Cypher to read and update a graph from Python, REST or Bolt. For a first
+example, see [Run your first query](getting-started/first-query.md). The
+[compatibility guide](known-cypher-issues.md) covers traversal limits,
+unsupported query shapes and the openCypher audit.
 
 ## Query execution
 
@@ -26,8 +24,7 @@ supported write-query variants.
 
 The compiler checks GraphArrow's supported subset after syntax parsing, including
 binding scope, node/relationship conflicts and known invalid operand types.
-The [known issues](known-cypher-issues.md) describe remaining gaps. The
-[V1 planner](planner-v1.md) covers selected read shapes; other supported shapes
+The [planner](planner-v1.md) covers selected read shapes; other supported shapes
 use the direct executor. Query support is broader than planner coverage.
 Composable read queries use explicit stages in
 [cypher_pipeline.py](../src/grapharrow/use_cases/cypher_pipeline.py) and typed
@@ -405,7 +402,7 @@ such as `*2..1` matches no paths. `OPTIONAL MATCH` preserves each input row
 and binds newly introduced values to `null` in that case. Each variable-length
 segment has a default upper limit of ten hops. To lower the instance limit,
 set `GRAPHARROW_CYPHER_MAX_VARIABLE_LENGTH_HOPS` to a value from 1 through 9.
-For example, set it to 5 to retain the previous default. The read-only MCP
+The read-only MCP
 tool also applies its own five-hop ceiling to the complete pattern chain.
 General path enumeration requires an explicit upper bound.
 
