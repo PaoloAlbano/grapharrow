@@ -15,15 +15,17 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 FINAL_VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 STABLE_TAG = re.compile(rf"v({FINAL_VERSION})")
-DEVELOPMENT_VERSION = re.compile(rf"({FINAL_VERSION})\.dev([1-9][0-9]*)")
+DEVELOPMENT_VERSION = re.compile(rf"({FINAL_VERSION})\.dev(0|[1-9][0-9]*)")
 NIGHTLY_TAG = re.compile(r"nightly-([a-f0-9]{40})")
 
 
 def project_version(root: Path = ROOT, *, allow_development: bool = False) -> str:
     """Read the committed or runner-local package version."""
     version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
-    pattern = rf"{FINAL_VERSION}(?:\.dev[1-9][0-9]*)?" if allow_development else FINAL_VERSION
-    if not isinstance(version, str) or not re.fullmatch(pattern, version):
+    if not isinstance(version, str) or not (
+        re.fullmatch(FINAL_VERSION, version)
+        or (allow_development and DEVELOPMENT_VERSION.fullmatch(version))
+    ):
         raise ValueError("Expected canonical X.Y.Z")
     return version
 
@@ -75,13 +77,32 @@ def release_covers_commit(releases: list[dict[str, Any]], revision: str, root: P
     )
 
 
-def nightly_metadata(
-    repository: str, revision: str, run_number: int, root: Path = ROOT
-) -> dict[str, str]:
+def next_nightly_number(releases: list[dict[str, Any]], version: str) -> int:
+    """Advance the highest published suffix for this version, including legacy builds."""
+    highest = -1
+    for release in releases:
+        if release.get("draft") or not NIGHTLY_TAG.fullmatch(release["tag_name"]):
+            continue
+        title = release.get("name") or ""
+        candidates = [title.removeprefix("GraphArrow ").removesuffix(" (Nightly)")]
+        # A maintainer can rename the release without changing the wheel.
+        candidates.extend(
+            asset["name"].split("-")[1]
+            for asset in release.get("assets", [])
+            if asset["name"].startswith("grapharrow-") and asset["name"].endswith(".whl")
+        )
+        for candidate in candidates:
+            match = DEVELOPMENT_VERSION.fullmatch(candidate)
+            if match and match[1] == version:
+                highest = max(highest, int(match[2]))
+    return highest + 1
+
+
+def nightly_metadata(repository: str, revision: str, root: Path = ROOT) -> dict[str, str]:
     """Select an unpublished main commit and its development version."""
     tag = f"nightly-{revision}"
-    if not NIGHTLY_TAG.fullmatch(tag) or run_number < 1:
-        raise ValueError("Expected a full Git revision and a positive run number")
+    if not NIGHTLY_TAG.fullmatch(tag):
+        raise ValueError("Expected a full Git revision")
     version = project_version(root)
     require_locked_version(version, root)
     pages = subprocess.check_output(
@@ -99,9 +120,10 @@ def nightly_metadata(
     if tuple(map(int, version.split("."))) <= highest:
         major, minor, patch = highest
         version = f"{major}.{minor}.{patch + 1}"
+    number = next_nightly_number(published, version)
     return {
         "tag": tag,
-        **publication_metadata(f"{version}.dev{run_number}", repository, prerelease=True),
+        **publication_metadata(f"{version}.dev{number}", repository, prerelease=True),
     }
 
 
@@ -186,9 +208,7 @@ def main() -> None:
     elif args.tag or args.nightly:
         repository = os.environ["GITHUB_REPOSITORY"]
         if args.nightly:
-            values = nightly_metadata(
-                repository, os.environ["GITHUB_SHA"], int(os.environ["GITHUB_RUN_NUMBER"])
-            )
+            values = nightly_metadata(repository, os.environ["GITHUB_SHA"])
         else:
             values = {"tag": args.tag, **release_metadata(args.tag, repository)}
         if args.output:

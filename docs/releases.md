@@ -124,14 +124,19 @@ Otherwise it runs the full release checks and publishes the tested artifacts
 as a GitHub prerelease.
 
 A Nightly build uses a tag such as `nightly-<full-commit-sha>` and a
-development version such as `0.1.1.dev42`. The version uses the checkout
+development version such as `0.1.1.dev0`. The version uses the checkout
 version in `pyproject.toml` if it is ahead of the latest published stable
-version, or the next patch of the latest stable version. The suffix is the
-release workflow run number. The build checkout updates the package metadata
+version, or the next patch of the latest stable version. The first Nightly
+for each target version starts at `.dev0`. Each subsequent build uses one
+more than the highest published suffix for that version. Skipped runs and
+drafts do not advance the count. After `v0.1.1`, the next series starts
+at `0.1.2.dev0` unless the checkout specifies a higher version.
+
+The build checkout updates the package metadata
 and lockfile for the wheel and source archive. The commit on `main` retains
 its original version. GHCR publishes a versioned development image and its
-architecture tags. Helm uses the SemVer form `0.1.1-dev.42` for the chart
-version and keeps `0.1.1.dev42` as `appVersion` for the image tag. The Docker
+architecture tags. Helm uses the SemVer form `0.1.1-dev.0` for the chart
+version and keeps `0.1.1.dev0` as `appVersion` for the image tag. The Docker
 `latest` tag tracks the latest stable release.
 
 The workflow creates a Nightly tag only after validation succeeds. If

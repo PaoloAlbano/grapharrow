@@ -38,7 +38,8 @@ def test_release_version_comes_from_the_tag(metadata: Any) -> None:
 
 
 @pytest.mark.parametrize(
-    ("version", "expected"), [("0.5.7", "0.5.7"), ("0.5.7.dev123", "0.5.7-dev.123")]
+    ("version", "expected"),
+    [("0.5.7", "0.5.7"), ("0.5.7.dev0", "0.5.7-dev.0"), ("0.5.7.dev123", "0.5.7-dev.123")],
 )
 def test_helm_chart_version_uses_semver(metadata: Any, version: str, expected: str) -> None:
     assert metadata.helm_chart_version(version) == expected
@@ -190,7 +191,7 @@ def test_release_dry_run_previews_tag_without_creating_it(
     assert not run(root, "git", "status", "--porcelain")
 
 
-@pytest.mark.parametrize("version", ["0.2.0", "0.2.1.dev42"])
+@pytest.mark.parametrize("version", ["0.2.0", "0.2.1.dev0", "0.2.1.dev42"])
 @pytest.mark.parametrize("mismatch", [None, "pyproject.toml", "uv.lock"])
 def test_apply_build_version_checks_both_files(
     metadata: Any,
@@ -249,11 +250,11 @@ def test_nightly_skips_only_commits_covered_by_a_published_release(
         return check_output(command, **kwargs)
 
     monkeypatch.setattr(metadata.subprocess, "check_output", api)
-    result = metadata.nightly_metadata("Owner/GraphArrow", revision, 42, root)
+    result = metadata.nightly_metadata("Owner/GraphArrow", revision, root)
     if covers:
         assert result == {}
     else:
-        expected = "0.1.1.dev42" if kind == "older" else "0.1.0.dev42"
+        expected = "0.1.1.dev0" if kind == "older" else "0.1.0.dev0"
         assert result == {
             "tag": f"nightly-{revision}",
             "version": expected,
@@ -635,22 +636,52 @@ def test_blob_error_retries_the_same_tested_image(
         assert calls[-2][:3] == ("gh", "release", "edit")
 
 
+def test_nightly_counter_is_scoped_to_the_target_version(metadata: Any) -> None:
+    def nightly(number: str, *, draft: bool = False) -> dict[str, Any]:
+        return {
+            "tag_name": "nightly-" + "a" * 40,
+            "name": f"GraphArrow {number} (Nightly)",
+            "draft": draft,
+            "prerelease": True,
+        }
+
+    releases = [
+        nightly("0.5.10.dev25"),
+        nightly("0.5.11.dev0"),
+        nightly("0.5.11.dev1", draft=True),
+        {"tag_name": "v0.5.10", "name": "v0.5.10"},
+    ]
+    assert metadata.next_nightly_number(releases, "0.5.10") == 26
+    assert metadata.next_nightly_number(releases, "0.5.11") == 1
+    assert metadata.next_nightly_number(releases, "0.5.12") == 0
+    releases.append(
+        {
+            "tag_name": "nightly-" + "b" * 40,
+            "name": "Renamed build",
+            "assets": [{"name": "grapharrow-0.5.11.dev2-py3-none-any.whl"}],
+        }
+    )
+    assert metadata.next_nightly_number(releases, "0.5.11") == 3
+
+
 @pytest.mark.parametrize("covered_during_build", [False, True])
+@pytest.mark.parametrize("suffix", [0, 42])
 def test_nightly_creates_only_its_own_tag_after_image_validation(
-    publication: Any, monkeypatch: pytest.MonkeyPatch, covered_during_build: bool
+    publication: Any, monkeypatch: pytest.MonkeyPatch, covered_during_build: bool, suffix: int
 ) -> None:
     publisher, calls = publication
     tag, revision = "nightly-" + "a" * 40, "a" * 40
-    chart_name = "grapharrow-0.1.1-dev.42.tgz"
+    version = f"0.1.1.dev{suffix}"
+    chart_name = f"grapharrow-0.1.1-dev.{suffix}.tgz"
     for path in Path("dist").glob("grapharrow-0.1.0*"):
-        path.rename(path.with_name(path.name.replace("0.1.0", "0.1.1.dev42")))
+        path.rename(path.with_name(path.name.replace("0.1.0", version)))
     metadata = sys.modules["release_metadata"]
     metadata.write_checksums(Path("dist"))
     Path("helm-dist/grapharrow-0.1.0.tgz").unlink()
     write_chart_fixture(chart_name)
     monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
     monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
-    monkeypatch.setenv("RELEASE_VERSION", "0.1.1.dev42")
+    monkeypatch.setenv("RELEASE_VERSION", version)
     monkeypatch.setenv("RELEASE_TAG", tag)
     monkeypatch.setattr(publisher, "release_covers_commit", lambda *args: covered_during_build)
     original = publisher.run
@@ -659,7 +690,7 @@ def test_nightly_creates_only_its_own_tag_after_image_validation(
         value = original(*args, **kwargs)
         if args[:3] == ("docker", "image", "inspect"):
             data = json.loads(value)
-            data[0]["Config"]["Labels"]["org.opencontainers.image.version"] = "0.1.1.dev42"
+            data[0]["Config"]["Labels"]["org.opencontainers.image.version"] = version
             return json.dumps(data)
         return value
 
@@ -674,7 +705,7 @@ def test_nightly_creates_only_its_own_tag_after_image_validation(
     assert calls.index(created_ref) > last_inspect
     creation = next(c for c in calls if c[:3] == ("gh", "release", "create"))
     assert creation[3] == tag and "--prerelease" in creation
-    assert "GraphArrow 0.1.1.dev42 (Nightly)" in creation
+    assert f"GraphArrow {version} (Nightly)" in creation
     assert f"helm-dist/{chart_name}#Helm chart ({chart_name})" in creation
     assert "--latest=false" in calls[-2]
     assert not any("ghcr.io/owner/grapharrow:latest" in c for c in calls)
