@@ -7,11 +7,14 @@ edit_uri: edit/main/docs/
 site_dir: dist/docs
 strict: true
 validation:
-  links:
-    anchors: warn
+  # Repository links are rewritten after Zensical scans the Markdown.
+  # Validate the resulting URLs in the built site instead.
+  invalid_links: false
+  invalid_link_anchors: true
 
 theme:
-  name: material
+  name: zensical
+  variant: classic
   language: en
   font: false
   logo: assets/grapharrow.jpg
@@ -44,11 +47,10 @@ theme:
 
 plugins:
   - search
-hooks:
-  - .github/docs_hooks.py
 extra_css:
   - assets/grapharrow.css
 markdown_extensions:
+  - docs_hooks
   - attr_list
   - md_in_html
   - tables

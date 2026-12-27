@@ -8,6 +8,7 @@ on:
       - "mkdocs.yml"
       - "Makefile"
       - ".github/docs_hooks.py"
+      - ".github/check_docs.py"
       - ".github/docs-requirements.txt"
       - ".github/workflows/docs.yml"
   push:
@@ -18,6 +19,7 @@ on:
       - "mkdocs.yml"
       - "Makefile"
       - ".github/docs_hooks.py"
+      - ".github/check_docs.py"
       - ".github/docs-requirements.txt"
       - ".github/workflows/docs.yml"
   workflow_dispatch:

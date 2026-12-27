@@ -2,7 +2,7 @@
 
 Start with **Native** for a local graph or a deployment with one writer.
 Choose **Delta Lake** when multiple GraphArrow replicas need to write to
-the same graph. Delta support is experimental.
+the same graph.
 
 ## Compare the backends
 

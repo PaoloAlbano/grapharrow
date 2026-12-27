@@ -440,7 +440,7 @@ def test_commit_notes_use_the_previous_published_ancestor(
     )
 
 
-def test_publication_adds_commit_notes_with_the_same_github_base(
+def test_publication_uses_only_the_custom_commit_notes(
     publication: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     publisher, _ = publication
@@ -463,9 +463,10 @@ def test_publication_adds_commit_notes_with_the_same_github_base(
     monkeypatch.setattr(publisher, "run", run)
     publisher.main()
     [(args, notes)] = created
-    assert "--generate-notes" in args
+    assert "--generate-notes" not in args
     assert args[args.index("--notes-file") + 1] == "-"
-    assert args[args.index("--notes-start-tag") + 1] == "v0.0.9"
+    assert "--notes-start-tag" not in args
+    assert "## Commits" in notes
     assert "perf(cypher): improve joins" in notes
 
 

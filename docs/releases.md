@@ -110,8 +110,7 @@ direct pushes to `main`. A stable release compares against the closest
 published stable tag on its history with a lower version. A Nightly build
 compares against the closest published stable or Nightly tag on its history.
 Without an eligible prior tag, the list covers the full history of the release
-commit. The GitHub-generated pull request summary uses the same base when one
-exists.
+commit.
 
 The **Kubernetes** section links to the Helm chart and the installation guide.
 

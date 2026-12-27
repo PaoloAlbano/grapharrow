@@ -1,30 +1,36 @@
 """Resolve repository links in rendered guides while keeping Markdown portable."""
 
 import posixpath
-import re
-from pathlib import Path
+from xml.etree.ElementTree import Element
 
-from mkdocs.structure.files import File
-
-
-def on_files(files, *, config):
-    """Use the same artwork as the repository README."""
-    logo = Path(__file__).resolve().parents[1] / "images" / "grapharrow_1.jpg"
-    files.append(File.generated(config, "assets/grapharrow.jpg", content=logo.read_bytes()))
+from markdown import Extension, Markdown
+from markdown.treeprocessors import Treeprocessor
+from zensical.extensions.context import ContextPreprocessor
 
 
-def on_page_markdown(markdown, *, page, config, **kwargs):
-    """Point references outside the site to their original files on GitHub."""
-    root = config.repo_url.rstrip("/")
-    directory = posixpath.dirname(f"docs/{page.file.src_uri}")
+class RepositoryLinks(Treeprocessor):
+    def run(self, root: Element) -> None:
+        context = ContextPreprocessor.from_markdown(self.md)
+        if context is None:
+            raise RuntimeError("Missing Zensical rendering context")
+        directory = posixpath.dirname(f"docs/{context.page.path}")
+        repository = context.config["repo_url"].rstrip("/")
+        for link in root.iter("a"):
+            target = link.get("href", "")
+            if not target.startswith(("../", "benchmarks/")):
+                continue
+            path, fragment, anchor = target.partition("#")
+            resolved = posixpath.normpath(posixpath.join(directory, path))
+            if resolved.startswith("docs/") and not resolved.startswith("docs/benchmarks"):
+                continue
+            kind = "tree" if path.endswith("/") else "blob"
+            link.set("href", f"{repository}/{kind}/main/{resolved}{fragment}{anchor}")
 
-    def resolve(match):
-        target = match.group(1)
-        path, fragment, anchor = target.partition("#")
-        kind = "tree" if path.endswith("/") else "blob"
-        resolved = posixpath.normpath(posixpath.join(directory, path))
-        if resolved.startswith("docs/") and not resolved.startswith("docs/benchmarks"):
-            return match.group(0)
-        return f"]({root}/{kind}/main/{resolved}{fragment}{anchor})"
 
-    return re.sub(r"\]\(\s*((?:\.\./|benchmarks/)[^)]*)\)", resolve, markdown)
+class RepositoryLinksExtension(Extension):
+    def extendMarkdown(self, md: Markdown) -> None:
+        md.treeprocessors.register(RepositoryLinks(md), "repository_links", 5)
+
+
+def makeExtension() -> RepositoryLinksExtension:
+    return RepositoryLinksExtension()

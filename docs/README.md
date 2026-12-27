@@ -8,7 +8,7 @@ For shared deployments, [choose a storage backend](getting-started/storage.md).
 
 ## Preview the site
 
-Run `make docs` from the repository root and open
+Run `make docs` from the repository root to start Zensical and open
 [the local preview](http://127.0.0.1:8001/grapharrow/). The server reloads
 when the guides change. Run `make docs-build` to validate the site and
 build it into `dist/docs`. The documentation tools use an isolated uv

@@ -1,5 +1,5 @@
 UV ?= uv
-DOCS = $(UV) run --no-project --python 3.12 --with-requirements .github/docs-requirements.txt mkdocs
+DOCS = PYTHONPATH=.github $(UV) run --no-project --python 3.12 --with-requirements .github/docs-requirements.txt zensical
 PYTHON ?= python3
 TEST_WORKERS ?= auto
 # Reference fixtures and the comparison report use shared resources.
@@ -71,11 +71,15 @@ help:
 
 docs: docs-serve
 
-docs-serve:
+docs/assets/grapharrow.jpg: images/grapharrow_1.jpg
+	cp $< $@
+
+docs-serve: docs/assets/grapharrow.jpg
 	$(DOCS) serve --dev-addr 127.0.0.1:8001
 
-docs-build:
-	$(DOCS) build --strict
+docs-build: docs/assets/grapharrow.jpg
+	$(DOCS) build --clean --strict
+	$(PYTHON) .github/check_docs.py
 
 version:
 	$(if $(strip $(BETA)),$(error Use a final version bump. Nightly builds run once a week))

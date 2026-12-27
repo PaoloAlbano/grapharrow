@@ -281,7 +281,6 @@ def main() -> None:
             tag,
             "--verify-tag",
             "--draft",
-            "--generate-notes",
             "--notes-file",
             "-",
             "--title",
@@ -291,8 +290,6 @@ def main() -> None:
             f"{chart}#Helm chart ({chart.name})",
             *map(str, assets),
         ]
-        if previous_tag is not None:
-            args.extend(("--notes-start-tag", previous_tag))
         if metadata["prerelease"] == "true":
             args.extend(("--prerelease", "--latest=false"))
         run(*args, input=notes)

@@ -65,8 +65,8 @@ SDKs optional; the default Docker image includes them for all providers. SDKs ar
 imported only when their provider is used. See
 [Dependencies and Installation](docs/dependency-compatibility.md) for details.
 
-Native is the default Storage Backend. To run the experimental Delta Lake
-backend, use `--extra delta` with uv and set `GRAPHARROW_STORAGE_BACKEND=delta`.
+Native is the default storage backend. To use Delta Lake, install the `delta`
+extra with uv and set `GRAPHARROW_STORAGE_BACKEND=delta`.
 The runtime Docker image includes both backends. See
 [Storage Backends](docs/storage-backends.md) for setup and write-conflict behavior.
 

@@ -7,7 +7,7 @@ select the backend when the application starts.
 | Backend | Graph storage | Writer deployment |
 | --- | --- | --- |
 | `native` (default) | Immutable Parquet files and a conditionally updated snapshot head | One writer instance and any number of readers |
-| `delta` (experimental) | One Delta Lake table per graph | Independent replicas can write through the same Delta transaction log |
+| `delta` | One Delta Lake table per graph | Independent replicas can write through the same Delta transaction log |
 
 The database path selects the physical storage. Use a filesystem path, an
 `s3://` URI, or an `az://` URI with Delta. Native also supports `gs://` URIs.
