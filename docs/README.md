@@ -14,10 +14,11 @@ when the guides change. Run `make docs-build` to validate the site and
 build it into `dist/docs`. The documentation tools use an isolated uv
 environment.
 
-The [documentation workflow](../.github/workflows/docs.yml) validates
-changes on pull requests and pushes to `main`. To publish, select
-**GitHub Actions** as the source in **Settings → Pages**, then run the
-**Documentation** workflow from `main`.
+The [documentation workflow](../.github/workflows/docs.yml) checks the site on
+pull requests and publishes it to GitHub Pages after a successful build when
+documentation changes reach `main`. To republish manually, run the
+**Documentation** workflow on `main`. The repository uses **GitHub Actions**
+as the publishing source in **Settings → Pages**.
 
 ## Technical guides
 
