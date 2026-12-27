@@ -35,6 +35,7 @@ dist/
 /.local-notes/
 
 scripts/*
+!scripts/assemble_runtime.py
 !scripts/benchmark_bolt_engines.py
 !scripts/benchmark_cypher_engine.py
 !scripts/benchmark_cypher_columnar.py

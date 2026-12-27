@@ -53,11 +53,13 @@ REST and Bolt. It changes the StatefulSet scale subresource in autoscaling
 mode and checks that the gateway serves the new pods and preserves existing
 ANA sessions.
 
-To refresh the pinned base, resolve the current multi-platform digest for
-`python:3.15-slim-trixie` with `docker buildx imagetools inspect`, then update
-the digest in the [Dockerfile](../Dockerfile) and rerun CI. The Dockerfile
-applies Debian package updates before scanning. Update runtime Python
-dependencies through `uv.lock` and rerun CI.
+To refresh the pinned bases, resolve the multi-platform digests with
+`docker buildx imagetools inspect` for `python:3.15-slim-trixie` (build) and
+`gcr.io/distroless/cc-debian13:nonroot` (runtime). Update the digests in the
+[Dockerfile](../Dockerfile) and rerun CI on both architectures. The build
+stage applies Debian updates before [assembling the runtime](../scripts/assemble_runtime.py).
+The final scan covers the distroless base and the copied Debian libraries.
+Update runtime Python dependencies through `uv.lock` and rerun CI.
 
 ## Preparing a release
 

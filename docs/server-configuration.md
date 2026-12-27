@@ -303,8 +303,16 @@ with httpx.Client(
 
 ## Docker
 
-The runtime image uses Python 3.15 on Debian slim. It installs the GraphArrow
-wheel and locked runtime dependencies and runs as UID/GID `65532:65532`.
+The runtime image uses Python 3.15 on Debian 13 distroless CC. It includes
+the GraphArrow wheel, locked dependencies and TLS certificates. The only
+account is `nonroot` (UID/GID `65532:65532`). The image has no shell, package
+manager or compiler. Use `docker logs` for diagnostics and run the Python
+interpreter directly with `docker exec grapharrow-http /app/.venv/bin/python -V`.
+
+The examples below enforce a read-only root filesystem, drop Linux capabilities
+and prevent privilege escalation. The database volume and temporary directory
+remain writable. For a bind mount, grant UID 65532 write access to the data
+directory on the host.
 
 ```sh
 docker build -t grapharrow:local .

@@ -48,6 +48,46 @@ def count(client: httpx.Client) -> None:
     assert response.json()["data"]["rows"] == [{"n": 2}], response.text
 
 
+RUNTIME_CHECK = """
+import bz2, ctypes, decimal, grp, lzma, os, pwd, shutil, ssl, sys, tempfile, uuid, zlib
+from importlib.metadata import version
+from importlib.util import find_spec
+from pathlib import Path
+
+import pyarrow
+from grapharrow.app import build_application
+
+assert f"{sys.version_info.major}.{sys.version_info.minor}" == sys.argv[1], sys.version
+assert (os.getuid(), os.getgid(), os.geteuid(), os.getegid()) == (65532,) * 4
+assert not any(account.pw_uid == 0 for account in pwd.getpwall())
+assert not any(group.gr_gid == 0 for group in grp.getgrall())
+assert os.statvfs("/").f_flag & os.ST_RDONLY, "The root filesystem must be read-only"
+assert not os.access("/app/.venv", os.W_OK)
+for command in ("sh", "bash", "apt", "apt-get", "dpkg", "pip", "uv", "gcc", "curl", "wget"):
+    assert shutil.which(command) is None, command
+for module in ("pip", "ensurepip", "agent_native_graph", "neo4j"):
+    assert find_spec(module) is None, module
+status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
+assert int(status["NoNewPrivs"]) == 1
+assert int(status["CapEff"], 16) == int(status["CapBnd"], 16) == 0
+assert ssl.create_default_context().get_ca_certs()
+assert uuid.uuid4().version == 4
+
+packages = ("boto3", "azure-identity", "azure-storage-blob", "google-cloud-storage", "deltalake")
+for package in packages:
+    version(package)
+with tempfile.TemporaryDirectory() as work:
+    app = build_application(work)
+    app.use_cases.cypher.execute("CREATE (:Local {value:1})")
+sdk_modules = ("boto3", "botocore", "azure.identity", "azure.storage.blob",
+               "google.cloud.storage", "deltalake")
+assert not [name for name in sys.modules if any(
+    name == sdk or name.startswith(sdk + ".") for sdk in sdk_modules)]
+import boto3, azure.identity, azure.storage.blob, google.cloud.storage, deltalake
+print(version("grapharrow"))
+"""
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image")
@@ -64,24 +104,7 @@ def main() -> None:
         "/app/.venv/bin/python",
         args.image,
         "-c",
-        "from importlib.metadata import version; from importlib.util import find_spec; "
-        "import bz2, ctypes, curses, dbm.gnu, dbm.ndbm, decimal, lzma, os, readline, "
-        "sqlite3, ssl, sys, tempfile, uuid, zlib; import pyarrow; "
-        "assert f'{sys.version_info.major}.{sys.version_info.minor}' == sys.argv[1], sys.version; "
-        "assert (os.getuid(), os.getgid()) == (65532, 65532); "
-        "assert ssl.create_default_context().get_ca_certs(); "
-        "assert find_spec('pip') is None; "
-        "[version(name) for name in ('boto3', 'azure-identity', 'azure-storage-blob', "
-        "'google-cloud-storage', 'deltalake')]; "
-        "from grapharrow.app import build_application; "
-        "app = build_application(tempfile.mkdtemp()); "
-        "app.use_cases.cypher.execute('CREATE (:Local {value:1})'); "
-        "sdk_modules = ('boto3', 'botocore', 'azure.identity', 'azure.storage.blob', "
-        "'google.cloud.storage', 'deltalake'); "
-        "assert not [name for name in sys.modules if any("
-        "name == sdk or name.startswith(sdk + '.') for sdk in sdk_modules)]; "
-        "assert find_spec('agent_native_graph') is None; assert find_spec('neo4j') is None; "
-        "print(version('grapharrow'))",
+        RUNTIME_CHECK,
         args.expected_python,
     )
     assert installed == expected, (installed, expected)

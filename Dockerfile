@@ -30,19 +30,21 @@ RUN --mount=type=bind,from=distribution,source=/dist,target=/dist \
     && python -m pip --python /app/.venv install --no-cache-dir --no-deps /dist/*.whl \
     && install -d -m 0755 -o 65532 -g 65532 /data
 
-FROM ${PYTHON_BASE} AS runtime
+FROM dependencies AS python-runtime
+RUN --mount=type=tmpfs,target=/var/cache/apt/archives \
+    apt-get update && apt-get upgrade -y --no-install-recommends
+RUN --mount=type=bind,source=scripts/assemble_runtime.py,target=/assemble.py \
+    python /assemble.py
+
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     GRAPHARROW_DATABASE_PATH=/data/grapharrow \
+    LD_LIBRARY_PATH=/usr/local/lib \
+    HOME=/home/nonroot \
     PATH="/app/.venv/bin:$PATH"
 WORKDIR /app
-RUN --mount=type=tmpfs,target=/var/cache/apt/archives \
-    apt-get update \
-    && apt-get upgrade -y --no-install-recommends \
-    && rm -rf /var/lib/apt/lists/* \
-    && python -m pip uninstall --yes pip \
-    && rm -rf /usr/local/lib/python*/ensurepip
-COPY --from=dependencies /app/.venv /app/.venv
+COPY --from=python-runtime /runtime/ /
 COPY --from=dependencies --chown=65532:65532 /data /data
 USER 65532:65532
 EXPOSE 8000 7687

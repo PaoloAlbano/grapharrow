@@ -397,8 +397,8 @@ See [Storage Backends](docs/storage-backends.md) for Delta setup.
 
 ## Docker
 
-The Debian slim runtime uses Python 3.15, runs as non-root and supports a
-read-only root filesystem. Build it locally with Docker.
+The distroless runtime uses Python 3.15, runs as UID/GID `65532:65532` and
+supports a read-only root filesystem. Build it locally with Docker.
 
 ```bash
 docker build -t grapharrow:runtime .

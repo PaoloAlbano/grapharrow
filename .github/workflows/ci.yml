@@ -185,7 +185,7 @@ jobs:
           version="${BUILD_VERSION:-$(python .github/release_metadata.py --version)}"
           mkdir image-reports
           docker buildx build --load --platform "linux/$ARCH" --target runtime \
-            --no-cache-filter runtime --build-arg DISTRIBUTION_SOURCE=prebuilt \
+            --no-cache-filter python-runtime --build-arg DISTRIBUTION_SOURCE=prebuilt \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.version=$version" \
