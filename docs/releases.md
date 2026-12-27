@@ -183,6 +183,20 @@ the owner must configure package visibility separately so public users can pull
 the image without authentication. See the
 [GitHub Container registry guide](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
 
+## Daily Docker vulnerability scan
+
+The [daily scan](../.github/workflows/scan-release.yml) runs at 20:00 in
+`Europe/Rome`, even when `main` has no new commits. You can also run
+**Daily Docker vulnerability scan** manually on `main` in GitHub Actions.
+
+The workflow resolves the stable `latest` image once and downloads the latest
+Trivy database for both Linux amd64 and arm64 scans. It selects each image by
+its manifest digest. The run summary counts distinct vulnerability IDs by
+severity for each platform.
+The `release-image-reports` artifact retains the manifest and both JSON
+reports for 30 days. As in CI, a high or critical finding with a fix available
+fails the run. The scan requires read-only access and publishes no images.
+
 ## Publication integrity and failures
 
 The release job downloads the tested wheel/source artifacts, Helm package,
